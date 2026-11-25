@@ -194,12 +194,12 @@ export default function SettingsTab() {
           <label className="checkbox-label">
             <input
               type="checkbox"
-              checked={s.redownload_deleted_locally}
+              checked={!s.redownload_deleted_locally}
               onChange={(e) =>
-                setS((prev) => ({ ...prev, redownload_deleted_locally: e.target.checked }))
+                setS((prev) => ({ ...prev, redownload_deleted_locally: !e.target.checked }))
               }
             />
-            {"Не докачивать удалённые с ПК вручную"}
+            Не докачивать удалённые с ПК вручную
           </label>
           <label className="checkbox-label">
             <input

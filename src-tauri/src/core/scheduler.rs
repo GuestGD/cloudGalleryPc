@@ -132,6 +132,35 @@ impl Scheduler {
         if reset_n > 0 {
             eprintln!("[Sync] Сброшено {} элементов из error в pending", reset_n);
         }
+        // Сверить скачанные элементы с диском: если файл удалён пользователем —
+        // вернуть в pending (или пометить deleted_locally, если перекачка отключена).
+        let should_redownload = self.downloader.is_redownload_deleted_locally();
+        let downloaded_items = self.db.get_downloaded_items(&self.vault_id).unwrap_or_default();
+        for item in downloaded_items {
+            let path = std::path::Path::new(&item.local_path);
+            if item.local_path.is_empty() || !path.exists() {
+                if should_redownload {
+                    eprintln!(
+                        "[Sync] Файл '{}' отсутствует на диске — возвращаем в очередь на скачивание",
+                        item.title
+                    );
+                    let _ = self.db.mark_pending(&item.item_key);
+                } else {
+                    let _ = self.db.mark_deleted_locally(&item.item_key);
+                }
+            }
+        }
+
+        // Если перекачка удалённых разрешена — вернуть в очередь уже помеченные
+        // как deleted_locally (например, после включения галочки в настройках).
+        // Этот блок должен выполняться ДО get_pending_items, чтобы restored
+        // элементы попали в очередь скачивания в этом же запуске sync_now.
+        if should_redownload {
+            let restored = self.db.reset_deleted_locally_to_pending(&self.vault_id).unwrap_or(0);
+            if restored > 0 {
+                eprintln!("[Sync] Восстановлено из deleted_locally в очередь pending: {}", restored);
+            }
+        }
         let peer_id = self.peer_id.read().unwrap().clone();
         eprintln!(
             "[Sync] Start sync for peer_id={}, since={}",

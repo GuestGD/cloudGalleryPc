@@ -31,6 +31,8 @@ impl VkProvider {
             .user_agent(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .cookie_store(true)
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()
             .expect("не удалось создать reqwest client");
@@ -515,38 +517,125 @@ impl CloudProvider for VkProvider {
         dest_part_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
     ) -> ProviderResult<u64> {
-        let resp = self
-            .client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| ProviderError::Network(e.to_string()))?;
-
-        if !resp.status().is_success() {
-            return Err(ProviderError::Fatal(format!("HTTP {}", resp.status())));
-        }
-
-        let total_size = resp.content_length().unwrap_or(0);
-        let mut stream = resp.bytes_stream();
-        let mut file = File::create(dest_part_path)
-            .await
-            .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?;
-        let mut downloaded: u64 = 0;
-
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
-            file.write_all(&chunk)
-                .await
-                .map_err(|e| ProviderError::Fatal(format!("write error: {}", e)))?;
-            downloaded += chunk.len() as u64;
-            if let Some(cb) = &on_progress {
-                cb(downloaded, total_size);
+        let mut download_url = url.to_string();
+        if download_url.contains("vk.com/doc") || download_url.contains("vk.ru/doc") {
+            // Добавляем dl=1 только если параметра dl= ещё нет в URL,
+            // чтобы не сломать существующий dl=<hash> или api=1.
+            if !download_url.contains("dl=") {
+                if download_url.contains('?') {
+                    download_url.push_str("&dl=1");
+                } else {
+                    download_url.push_str("?dl=1");
+                }
             }
         }
 
-        file.flush().await.map_err(|e| ProviderError::Fatal(format!("flush error: {}", e)))?;
-        Ok(downloaded)
+        let mut tried_direct_from_html = false;
+        loop {
+            let resp = self
+                .client
+                .get(&download_url)
+                .header(reqwest::header::ACCEPT, "*/*")
+                .send()
+                .await
+                .map_err(|e| ProviderError::Network(e.to_string()))?;
+
+            let status = resp.status();
+            let final_url = resp.url().as_str().to_string();
+            let content_type = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("")
+                .to_lowercase();
+
+            // ВК может отдать HTML-страницу вместо файла (устаревшая ссылка,
+            // требуются куки, или страница-обёртка с прямой ссылкой на файл).
+            if content_type.contains("text/html") {
+                if tried_direct_from_html {
+                    return Err(ProviderError::UrlExpired);
+                }
+                let html = resp.text().await.unwrap_or_default();
+                let title = extract_html_title(&html);
+                let snippet: String = html
+                    .lines()
+                    .map(|l| l.trim())
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(400)
+                    .collect();
+                eprintln!(
+                    "[VK] HTML вместо файла: status={}, final_url={}, title={:?}, html={:?}",
+                    status, final_url, title, snippet
+                );
+
+                // Пробуем вытащить прямую CDN-ссылку из HTML и скачать по ней 1 раз.
+                if let Some(direct_url) = extract_direct_cdn_url(&html) {
+                    eprintln!(
+                        "[VK] Прямая ссылка найдена в HTML, повторная загрузка: {}",
+                        direct_url
+                    );
+                    download_url = direct_url;
+                    tried_direct_from_html = true;
+                    continue;
+                }
+
+                return Err(ProviderError::UrlExpired);
+            }
+
+            if !status.is_success() {
+                return Err(ProviderError::Fatal(format!("HTTP {}", status)));
+            }
+
+            let total_size = resp.content_length().unwrap_or(0);
+            let mut stream = resp.bytes_stream();
+            let mut file = File::create(dest_part_path)
+                .await
+                .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?;
+            let mut downloaded: u64 = 0;
+
+            while let Some(chunk) = stream.next().await {
+                let chunk = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|e| ProviderError::Fatal(format!("write error: {}", e)))?;
+                downloaded += chunk.len() as u64;
+                if let Some(cb) = &on_progress {
+                    cb(downloaded, total_size);
+                }
+            }
+
+            file.flush().await.map_err(|e| ProviderError::Fatal(format!("flush error: {}", e)))?;
+            return Ok(downloaded);
+        }
     }
+}
+
+/// Извлечь содержимое тега <title> из HTML для диагностики.
+fn extract_html_title(html: &str) -> Option<String> {
+    let re = Regex::new(r"(?i)<title>(.*?)</title>").ok()?;
+    re.captures(html)
+        .and_then(|c| c.get(1))
+        .map(|m| m.as_str().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Вытащить прямую ссылку на файл из HTML-обёртки ВК
+/// (ссылки на userapi.com / vk.com / vk.ru с параметром dl=).
+fn extract_direct_cdn_url(html: &str) -> Option<String> {
+    let re = Regex::new(
+        r#"https?://[^"'\s<>]*?(?:userapi\.com|vk\.com|vk\.ru)[^"'\s<>]*"#,
+    )
+    .ok()?;
+    for m in re.find_iter(html) {
+        let mut url = m.as_str().replace("&amp;", "&");
+        url = url.replace("&quot;", "\"").replace("&#39;", "'");
+        if url.contains("dl=") || url.contains("userapi.com") {
+            return Some(url);
+        }
+    }
+    None
 }
 
 #[cfg(test)]

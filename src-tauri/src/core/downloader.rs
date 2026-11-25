@@ -73,6 +73,16 @@ impl Downloader {
         *f = flag;
     }
 
+    /// Текущее значение флага перекачки удалённых локально.
+    pub fn redownload_deleted_locally(&self) -> bool {
+        *self.redownload_deleted_locally.read().unwrap()
+    }
+
+    /// Текущее значение флага перекачки удалённых локально (именованный геттер для scheduler).
+    pub fn is_redownload_deleted_locally(&self) -> bool {
+        *self.redownload_deleted_locally.read().unwrap()
+    }
+
     /// Обновить режим организации папок в рантайме.
     pub fn update_organize_mode(&self, mode: String) {
         let mut m = self.organize_mode.write().unwrap();
@@ -158,19 +168,21 @@ impl Downloader {
             let p = Path::new(&item.local_path);
             if p.exists() {
                 if let Ok(meta) = fs::metadata(p).await {
-                    if meta.len() == item.size as u64 {
+                    let size = meta.len();
+                    if size == item.size as u64 {
                         let _ = self.db.mark_downloaded(&item.item_key, &item.local_path);
                         return Ok(());
                     }
+                    // Огрызок: файл существует, но намного меньше ожидаемого — удалить и перекачать.
+                    if item.size > 1_000_000 && size < 100_000 {
+                        let _ = fs::remove_file(p).await;
+                    }
                 }
+            } else if !self.is_redownload_deleted_locally() {
+                // Пользователь запретил докачивать удалённые файлы вручную.
+                let _ = self.db.mark_deleted_locally(&item.item_key);
+                return Ok(());
             }
-        }
-
-        // Статус downloaded, но файла нет на диске и не перекачивать удалённые.
-        let redownload = *self.redownload_deleted_locally.read().unwrap();
-        if !redownload {
-            let _ = self.db.mark_deleted_locally(&item.item_key);
-            return Err("файл удалён локально, перекачка отключена".into());
         }
 
         let token = self.token.read().unwrap().clone();
@@ -250,19 +262,30 @@ impl Downloader {
             let res = self.provider.download_stream(&url, &part_path, None).await;
             match res {
                 Ok(size) => {
-                    if size == 0 {
+                    // Если ожидаемый размер известен (> 0), скачанный файл не должен
+                    // быть в разы меньше — защита от HTML-заглушек вместо медиафайла.
+                    if item.size > 0 && size < (item.size as u64) / 2 && size < 1_000_000 {
                         let _ = fs::remove_file(&part_path).await;
-                        let msg = "скачан пустой файл".to_string();
+                        let msg = format!(
+                            "Файл повреждён или недокачан: получено {} байт из {}",
+                            size, item.size
+                        );
                         eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                         let _ = self.db.mark_error(&item.item_key, &msg);
                         return Err(msg);
                     }
-                    if let Err(e) = fs::rename(&part_path, &final_path).await {
+                    let rename_result = fs::rename(&part_path, &final_path).await;
+                    if rename_result.is_err() {
+                        // Fallback для Windows: copy + delete (освобождает файл,
+                        // захваченный индексатором Explorer — os error 87).
+                        if let Err(e) = fs::copy(&part_path, &final_path).await {
+                            let _ = fs::remove_file(&part_path).await;
+                            let msg = format!("save error: {}", e);
+                            eprintln!("[Downloader Error] '{}': {}", item.title, msg);
+                            let _ = self.db.mark_error(&item.item_key, &msg);
+                            return Err(msg);
+                        }
                         let _ = fs::remove_file(&part_path).await;
-                        let msg = format!("rename error: {}", e);
-                        eprintln!("[Downloader Error] '{}': {}", item.title, msg);
-                        let _ = self.db.mark_error(&item.item_key, &msg);
-                        return Err(msg);
                     }
                     let _ = self.db.mark_downloaded(&item.item_key, final_path.to_str().unwrap_or(""));
                     eprintln!(
@@ -274,7 +297,10 @@ impl Downloader {
                 Err(e) => {
                     let msg = provider_error_message(&e);
                     let lower = msg.to_lowercase();
-                    let is_expired = lower.contains("403") || lower.contains("404") || lower.contains("url expired");
+                    let is_expired = matches!(e, ProviderError::UrlExpired)
+                        || lower.contains("403")
+                        || lower.contains("404")
+                        || lower.contains("url expired");
 
                     if is_expired && !url_refreshed {
                         if let Ok(v) =

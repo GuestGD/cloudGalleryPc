@@ -26,7 +26,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rusqlite = { version = "0.33", features = ["bundled"] }
 keyring = "2"
-reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls"] }
+reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "cookies"] }
 tokio = { version = "1", features = ["full", "rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
 futures-util = "0.3"
 thiserror = "1"

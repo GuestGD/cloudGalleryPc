@@ -216,11 +216,49 @@ impl Db {
         Ok(out)
     }
 
+    pub fn get_downloaded_items(&self, vault_id: &str) -> rusqlite::Result<Vec<CloudItemRow>> {
+        let conn = open_db(&self.db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT item_key, remote_id, msg_id, title, size, ext, date, text, tags_json, url, local_path
+             FROM cloud_items WHERE vault_id = ?1 AND sync_status = 'downloaded'
+             ORDER BY date DESC"
+        )?;
+        let rows = stmt.query_map(params![vault_id], |r| {
+            Ok(CloudItemRow {
+                item_key: r.get(0)?,
+                remote_id: r.get(1)?,
+                msg_id: r.get(2)?,
+                title: r.get(3)?,
+                size: r.get(4)?,
+                ext: r.get(5)?,
+                date: r.get(6)?,
+                text: r.get(7)?,
+                tags_json: r.get(8)?,
+                url: r.get(9)?,
+                local_path: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn mark_downloaded(&self, item_key: &str, local_path: &str) -> rusqlite::Result<()> {
         let conn = open_db(&self.db_path)?;
         conn.execute(
             "UPDATE cloud_items SET sync_status = 'downloaded', local_path = ?1, downloaded_at = ?2, error_message = '' WHERE item_key = ?3",
             params![local_path, now_ts(), item_key],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_pending(&self, item_key: &str) -> rusqlite::Result<()> {
+        let conn = open_db(&self.db_path)?;
+        conn.execute(
+            "UPDATE cloud_items SET sync_status = 'pending', local_path = '', error_message = '' WHERE item_key = ?1",
+            params![item_key],
         )?;
         Ok(())
     }
@@ -337,7 +375,7 @@ impl Db {
     pub fn reset_deleted_locally_to_pending(&self, vault_id: &str) -> rusqlite::Result<usize> {
         let conn = open_db(&self.db_path)?;
         let n = conn.execute(
-            "UPDATE cloud_items SET sync_status = 'pending', error_message = '' WHERE vault_id = ?1 AND sync_status = 'deleted_locally'",
+            "UPDATE cloud_items SET sync_status = 'pending', local_path = '', error_message = '' WHERE vault_id = ?1 AND sync_status = 'deleted_locally'",
             params![vault_id],
         )?;
         Ok(n)
