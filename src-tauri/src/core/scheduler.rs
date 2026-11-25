@@ -1,0 +1,248 @@
+use crate::core::downloader::Downloader;
+use crate::core::events::{StatusThrottler, SyncStatusEvent};
+use crate::providers::CloudProvider;
+use crate::storage::db::Db;
+use std::sync::Arc;
+use std::time::Duration;
+use std::sync::RwLock;
+use tokio::sync::{Mutex, watch};
+use tokio::time::sleep;
+
+#[derive(Debug, Clone, Default)]
+pub struct SchedulerState {
+    pub status: String,
+    pub total_items: i64,
+    pub downloaded_count: i64,
+    pub pending_count: i64,
+    pub deleted_locally_count: i64,
+    pub error_count: i64,
+    pub active_downloads: usize,
+    pub last_sync_at: i64,
+    pub last_error: Option<String>,
+    pub is_paused: bool,
+    pub interval_minutes: u64,
+}
+
+pub struct Scheduler {
+    db: Arc<Db>,
+    provider: Arc<dyn CloudProvider>,
+    downloader: Arc<Downloader>,
+    token: Arc<RwLock<String>>,
+    peer_id: Arc<RwLock<String>>,
+    vault_id: String,
+    interval_minutes: Arc<RwLock<u64>>,
+    state: Arc<Mutex<SchedulerState>>,
+    state_tx: watch::Sender<SchedulerState>,
+    throttler: Arc<Mutex<StatusThrottler>>,
+}
+
+impl Scheduler {
+    pub fn new(
+        db: Arc<Db>,
+        provider: Arc<dyn CloudProvider>,
+        downloader: Arc<Downloader>,
+        token: String,
+        peer_id: String,
+        vault_id: String,
+        interval_minutes: u64,
+    ) -> Self {
+        let mut init_state = SchedulerState::default();
+        init_state.interval_minutes = interval_minutes;
+        let (state_tx, _) = watch::channel(init_state.clone());
+        Self {
+            db,
+            provider,
+            downloader,
+            token: Arc::new(RwLock::new(token)),
+            peer_id: Arc::new(RwLock::new(peer_id)),
+            vault_id,
+            interval_minutes: Arc::new(RwLock::new(interval_minutes)),
+            state: Arc::new(Mutex::new(init_state)),
+            state_tx,
+            throttler: Arc::new(Mutex::new(StatusThrottler::new())),
+        }
+    }
+
+    /// Обновить токен в рантайме (без перезапуска).
+    pub fn update_token(&self, token: String) {
+        let mut t = self.token.write().unwrap();
+        *t = token;
+    }
+
+    /// Обновить peer_id в рантайме.
+    pub fn update_peer_id(&self, peer_id: String) {
+        let mut p = self.peer_id.write().unwrap();
+        *p = peer_id;
+    }
+
+    /// Обновить интервал синхронизации в рантайме.
+    pub fn update_interval(&self, interval_minutes: u64) {
+        *self.interval_minutes.write().unwrap() = interval_minutes;
+        if let Ok(mut s) = self.state.try_lock() {
+            s.interval_minutes = interval_minutes;
+            let _ = self.state_tx.send(s.clone());
+        }
+    }
+
+    pub fn state_rx(&self) -> watch::Receiver<SchedulerState> {
+        self.state_tx.subscribe()
+    }
+
+    pub fn state(&self) -> Arc<Mutex<SchedulerState>> {
+        Arc::clone(&self.state)
+    }
+
+    pub async fn set_paused(&self, paused: bool) {
+        let mut s = self.state.lock().await;
+        s.is_paused = paused;
+        s.status = if paused { "paused".into() } else { "idle".into() };
+        let _ = self.state_tx.send(s.clone());
+    }
+
+    pub async fn is_paused(&self) -> bool {
+        self.state.lock().await.is_paused
+    }
+
+    pub async fn sync_now(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
+        let mut s = self.state.lock().await;
+        if s.status == "syncing" || s.status == "downloading" {
+            return Err("уже выполняется синхронизация".into());
+        }
+        s.status = "syncing".into();
+        s.last_error = None;
+        drop(s);
+        let _ = self.state_tx.send(self.state.lock().await.clone());
+
+        let since = self.db.get_sync_cursor(&self.vault_id).unwrap_or(0);
+        let token = self.token.read().unwrap().clone();
+        let peer_id = self.peer_id.read().unwrap().clone();
+        let items = self.provider.sync_incremental(&token, &peer_id, since).await;
+        let items = match items {
+            Ok(v) => v,
+            Err(e) => {
+                let mut s = self.state.lock().await;
+                s.status = "error".into();
+                s.last_error = Some(format!("sync error: {}", e));
+                let _ = self.state_tx.send(s.clone());
+                return Err(format!("sync error: {}", e));
+            }
+        };
+
+        if let Some(max_msg) = items.iter().map(|i| i.msg_id).max() {
+            let _ = self.db.upsert_vault(&self.vault_id, "vk", "VK", "{}", &max_msg.to_string());
+        }
+
+        let mut inputs = Vec::new();
+        for it in &items {
+            inputs.push(crate::storage::db::CloudItemInput {
+                item_key: it.doc_key.clone(),
+                remote_id: format!("doc{}_{}", it.owner_id, it.doc_id),
+                msg_id: it.msg_id,
+                title: it.title.clone(),
+                size: it.size,
+                ext: it.ext.clone(),
+                date: it.date,
+                text: it.text.clone(),
+                tags_json: serde_json::to_string(&it.tags).unwrap_or_default(),
+                url: String::new(),
+                provider_meta_json: serde_json::to_string(&it.provider_meta).unwrap_or_default(),
+            });
+        }
+        if !inputs.is_empty() {
+            let _ = self.db.upsert_items(&self.vault_id, &inputs);
+        }
+
+        {
+            let mut s = self.state.lock().await;
+            s.status = "downloading".into();
+            let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+            s.total_items = stats.total_items;
+            s.downloaded_count = stats.downloaded_count;
+            s.pending_count = stats.pending_count;
+            s.deleted_locally_count = stats.deleted_locally_count;
+            s.error_count = stats.error_count;
+            s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
+            drop(s);
+            let _ = self.state_tx.send(self.state.lock().await.clone());
+        }
+
+        let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
+        if !pending.is_empty() {
+            self.downloader.download_queue(pending).await;
+        }
+
+        {
+            let mut s = self.state.lock().await;
+            s.status = "idle".into();
+            let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+            s.total_items = stats.total_items;
+            s.downloaded_count = stats.downloaded_count;
+            s.pending_count = stats.pending_count;
+            s.deleted_locally_count = stats.deleted_locally_count;
+            s.error_count = stats.error_count;
+            drop(s);
+            let _ = self.state_tx.send(self.state.lock().await.clone());
+        }
+
+        self.emit_status(app_handle).await;
+        Ok(())
+    }
+
+    pub async fn retry_failed(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
+        let n = self.db.reset_errors_to_pending(&self.vault_id).unwrap_or(0);
+        if n > 0 {
+            let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
+            self.downloader.download_queue(pending).await;
+        }
+        self.emit_status(app_handle).await;
+        Ok(())
+    }
+
+    pub async fn restore_deleted_locally(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
+        let n = self.db.reset_deleted_locally_to_pending(&self.vault_id).unwrap_or(0);
+        if n > 0 {
+            let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
+            self.downloader.download_queue(pending).await;
+        }
+        self.emit_status(app_handle).await;
+        Ok(())
+    }
+
+    pub async fn emit_status(&self, app_handle: &tauri::AppHandle) {
+        let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+        let s = self.state.lock().await.clone();
+        let event = SyncStatusEvent {
+            state: s.status,
+            total_items: stats.total_items,
+            downloaded_count: stats.downloaded_count,
+            pending_count: stats.pending_count,
+            deleted_locally_count: stats.deleted_locally_count,
+            error_count: stats.error_count,
+            active_downloads: s.active_downloads,
+            last_sync_at: s.last_sync_at,
+            last_error: s.last_error,
+        };
+        let mut throttler = self.throttler.lock().await;
+        let _ = throttler.emit_if_ready(app_handle, "sync:status", event);
+    }
+
+    pub async fn run_loop(
+        scheduler: Arc<Scheduler>,
+        app_handle: tauri::AppHandle,
+    ) {
+        loop {
+            {
+                let s = scheduler.state.lock().await;
+                let interval = *scheduler.interval_minutes.read().unwrap();
+                if !s.is_paused && interval > 0 {
+                    drop(s);
+                    let _ = scheduler.sync_now(&app_handle).await;
+                } else {
+                    drop(s);
+                }
+            }
+            let secs = *scheduler.interval_minutes.read().unwrap() as u64 * 60;
+            sleep(Duration::from_secs(secs.max(1))).await;
+        }
+    }
+}

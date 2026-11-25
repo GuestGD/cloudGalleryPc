@@ -1,0 +1,239 @@
+use crate::core::organizer::build_download_path;
+use crate::providers::CloudProvider;
+use crate::storage::db::{CloudItemRow, Db};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::RwLock;
+use tokio::fs;
+use tokio::sync::{Semaphore, watch};
+
+const PART_SUFFIX: &str = ".part";
+
+pub struct Downloader {
+    db: Arc<Db>,
+    provider: Arc<dyn CloudProvider>,
+    token: Arc<RwLock<String>>,
+    peer_id: Arc<RwLock<String>>,
+    vault_id: String,
+    download_dir: Arc<RwLock<String>>,
+    semaphore: Arc<Semaphore>,
+    redownload_deleted_locally: Arc<RwLock<bool>>,
+    cancel_tx: watch::Sender<bool>,
+}
+
+impl Downloader {
+    pub fn new(
+        db: Arc<Db>,
+        provider: Arc<dyn CloudProvider>,
+        token: String,
+        peer_id: String,
+        vault_id: String,
+        download_dir: String,
+        max_concurrent: usize,
+        redownload_deleted_locally: bool,
+    ) -> Self {
+        Self {
+            db,
+            provider,
+            token: Arc::new(RwLock::new(token)),
+            peer_id: Arc::new(RwLock::new(peer_id)),
+            vault_id,
+            download_dir: Arc::new(RwLock::new(download_dir)),
+            semaphore: Arc::new(Semaphore::new(max_concurrent)),
+            redownload_deleted_locally: Arc::new(RwLock::new(redownload_deleted_locally)),
+            cancel_tx: watch::channel(false).0,
+        }
+    }
+
+    /// Обновить токен в рантайме.
+    pub fn update_token(&self, token: String) {
+        let mut t = self.token.write().unwrap();
+        *t = token;
+    }
+
+    /// Обновить peer_id в рантайме.
+    pub fn update_peer_id(&self, peer_id: String) {
+        let mut p = self.peer_id.write().unwrap();
+        *p = peer_id;
+    }
+
+    /// Обновить папку загрузок в рантайме.
+    pub fn update_download_dir(&self, download_dir: String) {
+        let mut d = self.download_dir.write().unwrap();
+        *d = download_dir;
+    }
+
+    /// Обновить флаг перекачки удалённых локально в рантайме.
+    pub fn update_redownload_deleted_locally(&self, flag: bool) {
+        let mut f = self.redownload_deleted_locally.write().unwrap();
+        *f = flag;
+    }
+
+    pub fn cancel_rx(&self) -> watch::Receiver<bool> {
+        self.cancel_tx.subscribe()
+    }
+
+    pub fn request_cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
+    pub fn reset_cancel(&self) {
+        let _ = self.cancel_tx.send(false);
+    }
+
+    pub async fn download_queue(&self, items: Vec<CloudItemRow>) {
+        let mut handles = Vec::new();
+        for item in items {
+            let permit = self.semaphore.clone().acquire_owned().await;
+            let dl = Self {
+                db: Arc::clone(&self.db),
+                provider: Arc::clone(&self.provider),
+                token: self.token.clone(),
+                peer_id: self.peer_id.clone(),
+                vault_id: self.vault_id.clone(),
+                download_dir: self.download_dir.clone(),
+                semaphore: Arc::clone(&self.semaphore),
+                redownload_deleted_locally: Arc::clone(&self.redownload_deleted_locally),
+                cancel_tx: self.cancel_tx.clone(),
+            };
+            let mut cancel_rx = self.cancel_tx.subscribe();
+            handles.push(tokio::spawn(async move {
+                let _permit = permit;
+                let _ = dl.download_one(item, &mut cancel_rx).await;
+            }));
+        }
+        for h in handles {
+            let _ = h.await;
+        }
+
+    }
+
+    async fn download_one(
+        &self,
+        item: CloudItemRow,
+        cancel_rx: &mut watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        // Проверка: уже скачан и файл существует с тем же размером.
+        if !item.local_path.is_empty() {
+            let p = Path::new(&item.local_path);
+            if p.exists() {
+                if let Ok(meta) = fs::metadata(p).await {
+                    if meta.len() == item.size as u64 {
+                        let _ = self.db.mark_downloaded(&item.item_key, &item.local_path);
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Статус downloaded, но файла нет на диске и не перекачивать удалённые.
+        let redownload = *self.redownload_deleted_locally.read().unwrap();
+        if !redownload {
+            let _ = self.db.mark_deleted_locally(&item.item_key);
+            return Err("файл удалён локально, перекачка отключена".into());
+        }
+
+        let token = self.token.read().unwrap().clone();
+        let peer_id = self.peer_id.read().unwrap().clone();
+        // Получить актуальный URL.
+        let url = if item.url.is_empty() {
+            let refreshed = self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await;
+            match refreshed {
+                Ok(v) => v.into_iter().find(|(id, _)| *id == item.msg_id).map(|(_, u)| u),
+                Err(e) => return Err(format!("refresh_urls: {}", e)),
+            }
+        } else {
+            Some(item.url.clone())
+        };
+
+        let mut url = match url {
+            Some(u) => u,
+            None => return Err("не удалось получить URL документа".into()),
+        };
+
+        let download_dir = self.download_dir.read().unwrap().clone();
+        // Итоговый путь + .part.
+        let final_path = build_download_path(
+            &download_dir,
+            "flat",
+            &item.title,
+            &item.ext,
+            &item.item_key,
+            item.date,
+        );
+        let part_path = format!("{}{}", final_path.display(), PART_SUFFIX);
+
+        let mut attempts: u32 = 0;
+        loop {
+            attempts += 1;
+            if *cancel_rx.borrow() {
+                let _ = fs::remove_file(&part_path).await;
+                return Err("отменено пользователем".into());
+            }
+
+            let res = self.provider.download_stream(&url, &part_path, None).await;
+            match res {
+                Ok(size) => {
+                    if size == 0 {
+                        return Err("скачан пустой файл".into());
+                    }
+                    if let Err(e) = fs::rename(&part_path, &final_path).await {
+                        return Err(format!("rename error: {}", e));
+                    }
+                    let _ = self.db.mark_downloaded(&item.item_key, final_path.to_str().unwrap_or(""));
+                    return Ok(());
+                }
+                Err(crate::providers::ProviderError::Network(msg))
+                | Err(crate::providers::ProviderError::Fatal(msg)) => {
+                    let lower = msg.to_lowercase();
+                    if (lower.contains("403") || lower.contains("404")) && attempts == 1 {
+                        if let Ok(v) = self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await {
+                            if let Some((_, new_url)) = v.into_iter().find(|(id, _)| *id == item.msg_id) {
+                                let _ = fs::remove_file(&part_path).await;
+                                // повторим с новым URL
+                                url = new_url;
+                                continue;
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(&part_path).await;
+                    let _ = self.db.mark_error(&item.item_key, &msg);
+                    return Err(msg);
+                }
+                Err(crate::providers::ProviderError::UrlExpired) => {
+                    if attempts == 1 {
+                        if let Ok(v) = self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await {
+                            if let Some((_, new_url)) = v.into_iter().find(|(id, _)| *id == item.msg_id) {
+                                let _ = fs::remove_file(&part_path).await;
+                                url = new_url;
+                                continue;
+                            }
+                        }
+                    }
+                    let _ = fs::remove_file(&part_path).await;
+                    let _ = self.db.mark_error(&item.item_key, "url expired");
+                    return Err("url expired".into());
+                }
+                Err(e) => {
+                    let _ = fs::remove_file(&part_path).await;
+                    let err_txt = format!("{:?}", e);
+                    let _ = self.db.mark_error(&item.item_key, &err_txt);
+                    return Err(err_txt);
+                }
+            }
+    }
+}
+
+
+        }
+
+/// Очистка осиротевших .part файлов в директории загрузок.
+pub async fn cleanup_part_files(download_dir: &str) {
+    let Ok(mut entries) = fs::read_dir(download_dir).await else { return };
+    while let Ok(Some(entry)) = entries.next_entry().await {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) == Some("part") {
+            let _ = fs::remove_file(&path).await;
+        }
+    }
+}

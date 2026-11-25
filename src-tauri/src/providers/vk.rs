@@ -1,0 +1,530 @@
+use crate::providers::{
+    CloudProvider, ConnectionInfo, ProviderCapabilities, ProviderError, ProviderResult, RemoteDocItem,
+};
+use async_trait::async_trait;
+use futures_util::stream::StreamExt;
+use regex::Regex;
+use serde_json::Value;
+use std::time::Duration;
+use tokio::fs::File;
+use tokio::io::AsyncWriteExt;
+
+const API_URL: &str = "https://api.vk.com/method/";
+const API_V: &str = "5.131";
+const REQUEST_TIMEOUT_SECS: u64 = 30;
+const EXECUTE_BATCH_PAUSE_MS: u64 = 250;
+const REFRESH_BATCH_SIZE: usize = 100;
+
+static TAG_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+
+fn tags_regex() -> &'static Regex {
+    TAG_RE.get_or_init(|| Regex::new(r"#[A-Za-zА-Яа-яЁё0-9_]+").unwrap())
+}
+
+pub struct VkProvider {
+    client: reqwest::Client,
+}
+
+impl VkProvider {
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .build()
+            .expect("не удалось создать reqwest client");
+        Self { client }
+    }
+
+    async fn api_call(
+        &self,
+        method: &str,
+        params: &[(&str, String)],
+        access_token: &str,
+    ) -> ProviderResult<Value> {
+        let mut req_params = params.to_vec();
+        req_params.push(("access_token".into(), access_token.to_string()));
+        req_params.push(("v".into(), API_V.to_string()));
+
+        let mut backoff_ms: u64 = 500;
+        for _attempt in 1..=5 {
+            let resp = self
+                .client
+                .post(format!("{}{}", API_URL, method))
+                .form(&req_params)
+                .send()
+                .await
+                .map_err(|e| ProviderError::Network(e.to_string()))?;
+
+            let status = resp.status();
+            let body: Value = resp.json().await.map_err(|e| ProviderError::Network(e.to_string()))?;
+
+            if status.is_success() {
+                if let Some(err) = body.get("error") {
+                    let code = err.get("code").and_then(|c| c.as_i64()).unwrap_or(0);
+                    let msg = err
+                        .get("error_msg")
+                        .and_then(|m| m.as_str())
+                        .unwrap_or("unknown")
+                        .to_string();
+
+                    if code == 9 {
+                        let wait_ms = err
+                            .get("wait")
+                            .and_then(|w| w.as_u64())
+                            .unwrap_or(backoff_ms);
+                        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(10000);
+                        continue;
+                    }
+                    if code == 6 {
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        backoff_ms = (backoff_ms * 2).min(10000);
+                        continue;
+                    }
+                    return Err(ProviderError::Fatal(format!("VK API error {}: {}", code, msg)));
+                }
+                return Ok(body);
+            } else {
+                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                backoff_ms = (backoff_ms * 2).min(10000);
+                continue;
+            }
+        }
+        Err(ProviderError::Fatal("VK API failed after retries".into()))
+    }
+
+    fn doc_download_url(doc: &Value) -> Option<String> {
+        let url = doc.get("url")?.as_str()?;
+        Some(Self::normalize_url(url))
+    }
+
+    pub fn normalize_url(url: &str) -> String {
+        if url.starts_with("http://") {
+            return format!("https://{}", &url["http://".len()..]);
+        }
+        url.to_string()
+    }
+
+    pub fn parse_tags(text: &str) -> Vec<String> {
+        tags_regex()
+            .find_iter(text)
+            .map(|m| m.as_str().to_string())
+            .collect()
+    }
+}
+
+impl VkProvider {
+    async fn execute_with_fallback(
+        &self,
+        token: &str,
+        peer_id: &str,
+        code: &str,
+        offset: i64,
+    ) -> ProviderResult<Value> {
+        let result = self
+            .api_call(
+                "execute",
+                &[
+                    ("code".into(), code.to_string()),
+                    ("peer_id".into(), peer_id.to_string()),
+                    ("offset".into(), offset.to_string()),
+                ],
+                token,
+            )
+            .await;
+
+        if result.is_err() {
+            return self
+                .api_call(
+                    "messages.getHistory",
+                    &[
+                        ("peer_id".into(), peer_id.to_string()),
+                        ("count".into(), "200".to_string()),
+                        ("offset".into(), offset.to_string()),
+                    ],
+                    token,
+                )
+                .await
+                .map(|v| {
+                    let items = v.get("response").and_then(|r| r.get("items")).cloned().unwrap_or(Value::Null);
+                    serde_json::json!({"items": items})
+                });
+        }
+        result
+    }
+
+    fn extract_docs_from_message(&self, msg: &Value, peer_id: &str) -> Option<RemoteDocItem> {
+        let msg_id = msg.get("id")?.as_i64()?;
+        let date = msg.get("date").and_then(|d| d.as_i64()).unwrap_or(0);
+        let text = msg.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
+        let tags = VkProvider::parse_tags(&text);
+
+        let attachments = msg.get("attachments")?.as_array()?;
+        for att in attachments {
+            if att.get("type")?.as_str()? != "doc" {
+                continue;
+            }
+            let doc = att.get("doc")?;
+            let owner_id = doc.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let doc_id = doc.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+            let title = doc
+                .get("title")
+                .and_then(|t| t.as_str())
+                .unwrap_or("без названия")
+                .to_string();
+            let size = doc.get("size").and_then(|v| v.as_i64()).unwrap_or(0);
+            let ext = doc
+                .get("ext")
+                .and_then(|e| e.as_str())
+                .unwrap_or("bin")
+                .to_string();
+
+            return Some(RemoteDocItem {
+                doc_key: format!("vk_default:doc{}_{}", owner_id, doc_id),
+                owner_id,
+                doc_id,
+                title,
+                size,
+                ext,
+                date,
+                text,
+                tags,
+                msg_id,
+                provider_meta: serde_json::json!({"peer_id": peer_id, "owner_id": owner_id, "doc_id": doc_id}),
+            });
+        }
+        None
+    }
+}
+
+#[async_trait]
+impl CloudProvider for VkProvider {
+    fn name(&self) -> &str {
+        "vk"
+    }
+
+    fn capabilities(&self) -> ProviderCapabilities {
+        ProviderCapabilities {
+            supports_streaming: true,
+            max_concurrent_downloads: 2,
+        }
+    }
+
+    async fn test_connection(&self, token: &str, group_id: &str, peer_id: &str) -> ProviderResult<ConnectionInfo> {
+        let groups_resp = self.api_call(
+            "groups.getById",
+            &[("group_ids".into(), group_id.to_string())],
+            token,
+        ).await?;
+        let groups = groups_resp
+            .get("response")
+            .and_then(|r| r.as_array())
+            .ok_or_else(|| ProviderError::Fatal("groups.getById: no response array".into()))?;
+        if groups.is_empty() {
+            return Err(ProviderError::Fatal(format!("группа не найдена: {}", group_id)));
+        }
+        let group = &groups[0];
+        let group_name = group
+            .get("name")
+            .and_then(|n| n.as_str())
+            .unwrap_or("неизвестно")
+            .to_string();
+        let is_closed = group.get("is_closed").and_then(|c| c.as_i64()).unwrap_or(0) != 0;
+
+        let peer_id_num: i64 = peer_id.parse().unwrap_or(0);
+        let peer_label = if peer_id_num < 2_000_000_000 {
+            // Личная страница — запрашиваем имя через users.get
+            let users_resp = self.api_call(
+                "users.get",
+                &[
+                    ("user_ids".into(), peer_id.to_string()),
+                    ("fields".into(), "screen_name".to_string()),
+                ],
+                token,
+            ).await?;
+            let users = users_resp
+                .get("response")
+                .and_then(|r| r.as_array())
+                .and_then(|arr| arr.first())
+                .ok_or_else(|| ProviderError::Fatal("users.get: no response array".into()))?;
+            let first_name = users.get("first_name").and_then(|v| v.as_str()).unwrap_or("");
+            let last_name = users.get("last_name").and_then(|v| v.as_str()).unwrap_or("");
+            let name = format!("{} {}", first_name, last_name).trim().to_string();
+            if name.is_empty() {
+                users.get("screen_name").and_then(|v| v.as_str()).unwrap_or(peer_id).to_string()
+            } else {
+                name
+            }
+        } else {
+            // Беседа или сообщество — через messages.getConversationsById
+            let conv_resp = self
+                .api_call(
+                    "messages.getConversationsById",
+                    &[("peer_ids".into(), peer_id.to_string())],
+                    token,
+                )
+                .await?;
+            let conversations = conv_resp
+                .get("response")
+                .and_then(|r| r.get("items"))
+                .and_then(|i| i.as_array())
+                .ok_or_else(|| ProviderError::Fatal("messages.getConversationsById: no items".into()))?;
+            if let Some(conv) = conversations.first() {
+                let peer = conv.get("peer").and_then(|p| p.as_object()).cloned().unwrap_or_default();
+                let peer_type = peer.get("type").and_then(|t| t.as_str()).unwrap_or("");
+                if peer_type == "chat" {
+                    conv.get("chat_settings")
+                        .and_then(|c| c.get("title"))
+                        .and_then(|t| t.as_str())
+                        .unwrap_or("беседа")
+                        .to_string()
+                } else {
+                    let first_name = peer.get("first_name").and_then(|v| v.as_str()).unwrap_or("");
+                    let last_name = peer.get("last_name").and_then(|v| v.as_str()).unwrap_or("");
+                    let name = format!("{} {}", first_name, last_name).trim().to_string();
+                    if name.is_empty() {
+                        group.get("name").and_then(|n| n.as_str()).unwrap_or("получатель").to_string()
+                    } else {
+                        name
+                    }
+                }
+            } else {
+                peer_id.to_string()
+            }
+        };
+
+        Ok(ConnectionInfo {
+            group_name,
+            is_closed,
+            peer_label,
+        })
+    }
+
+    async fn sync_incremental(&self, token: &str, peer_id: &str, since_msg_id: i64) -> ProviderResult<Vec<RemoteDocItem>> {
+        let mut items: Vec<RemoteDocItem> = Vec::new();
+
+        if since_msg_id == 0 {
+            let mut offset: i64 = 0;
+            loop {
+                let code = r#"
+                    var items = [];
+                    var offset = $offset;
+                    var count = 10;
+                    while (count > 0) {
+                        var batch = API.messages.getHistory({"peer_id": $peer_id, "count": 200, "offset": offset, "extended": 0});
+                        items = items.concat(batch.items);
+                        offset = offset + batch.items.length;
+                        if (batch.items.length < 200) { count = 0; }
+                        count = count - 1;
+                    }
+                    return { items: items, offset: offset };
+                "#;
+                let result = self.execute_with_fallback(token, peer_id, code, offset).await?;
+                let batch_items = result
+                    .get("items")
+                    .and_then(|v| v.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+                if batch_items.is_empty() {
+                    break;
+                }
+                let batch_len = batch_items.len();
+                for msg_val in batch_items {
+                    if let Some(item) = self.extract_docs_from_message(&msg_val, peer_id) {
+                        items.push(item);
+                    }
+                }
+                if batch_len < 200 {
+                    break;
+                }
+                offset += batch_len as i64;
+                tokio::time::sleep(Duration::from_millis(EXECUTE_BATCH_PAUSE_MS)).await;
+            }
+        } else {
+
+            let mut offset: i64 = 0;
+            loop {
+                let resp = self
+                    .api_call(
+                        "messages.getHistory",
+                        &[
+                            ("peer_id".into(), peer_id.to_string()),
+                            ("count".into(), "200".to_string()),
+                            ("offset".into(), offset.to_string()),
+                        ],
+                        token,
+                    )
+                    .await?;
+
+                let items_arr = resp
+                    .get("response")
+                    .and_then(|r| r.get("items"))
+                    .and_then(|i| i.as_array())
+                    .cloned()
+                    .unwrap_or_default();
+
+                if items_arr.is_empty() {
+                    break;
+                }
+
+                let arr_len = items_arr.len();
+                let mut stop = false;
+                for msg_val in items_arr {
+                    let msg_id = msg_val.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    if msg_id <= since_msg_id {
+                        stop = true;
+                        break;
+                    }
+                    if let Some(item) = self.extract_docs_from_message(&msg_val, peer_id) {
+                        items.push(item);
+                    }
+                }
+
+                if stop || arr_len < 200 {
+                    break;
+                }
+                offset += arr_len as i64;
+                tokio::time::sleep(Duration::from_millis(EXECUTE_BATCH_PAUSE_MS)).await;
+            }
+        }
+
+        Ok(items)
+    }
+
+
+    async fn refresh_urls(&self, token: &str, peer_id: &str, msg_ids: &[i64]) -> ProviderResult<Vec<(i64, String)>> {
+        let mut out: Vec<(i64, String)> = Vec::new();
+        for chunk in msg_ids.chunks(REFRESH_BATCH_SIZE) {
+            let ids_str: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let resp = self
+                .api_call(
+                    "messages.getById",
+                    &[
+                        ("message_ids".into(), ids_str.join(",")),
+                        ("peer_id".into(), peer_id.to_string()),
+                    ],
+                    token,
+                )
+                .await?;
+            let messages = resp
+                .get("response")
+                .and_then(|r| r.as_array())
+                .cloned()
+                .unwrap_or_default();
+            for msg_val in messages {
+                let msg_id = msg_val.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let attachments = msg_val.get("attachments").and_then(|a| a.as_array()).cloned().unwrap_or_default();
+                for att in attachments {
+                    let att_type = att.get("type").and_then(|v| v.as_str()).unwrap_or("");
+                    if att_type != "doc" {
+                        continue;
+                    }
+                    if let Some(doc) = att.get("doc") {
+                        if let Some(url) = Self::doc_download_url(doc) {
+                            out.push((msg_id, url));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+
+    async fn download_stream(
+        &self,
+        url: &str,
+        dest_part_path: &str,
+        on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+    ) -> ProviderResult<u64> {
+        let resp = self
+            .client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| ProviderError::Network(e.to_string()))?;
+
+        let total_size = resp.content_length().unwrap_or(0);
+        let mut stream = resp.bytes_stream();
+        let mut file = File::create(dest_part_path)
+            .await
+            .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?;
+        let mut downloaded: u64 = 0;
+
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|e| ProviderError::Fatal(format!("write error: {}", e)))?;
+            downloaded += chunk.len() as u64;
+            if let Some(cb) = &on_progress {
+                cb(downloaded, total_size);
+            }
+        }
+
+        file.flush().await.map_err(|e| ProviderError::Fatal(format!("flush error: {}", e)))?;
+        Ok(downloaded)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_tags() {
+        let tags = VkProvider::parse_tags("текст #тест1 #тест2 и ещё #тест1");
+        assert_eq!(tags, vec!["#тест1", "#тест2", "#тест1"]);
+    }
+
+    #[test]
+    fn test_parse_tags_empty() {
+        let tags = VkProvider::parse_tags("без тегов");
+        assert!(tags.is_empty());
+    }
+
+    #[test]
+    fn test_normalize_url_http_to_https() {
+        assert_eq!(
+            VkProvider::normalize_url("http://example.com/file.doc"),
+            "https://example.com/file.doc"
+        );
+    }
+
+    #[test]
+    fn test_normalize_url_already_https() {
+        assert_eq!(
+            VkProvider::normalize_url("https://example.com/file.doc"),
+            "https://example.com/file.doc"
+        );
+    }
+
+    #[test]
+    fn test_extract_docs_from_message() {
+        let provider = VkProvider::new();
+        let msg = serde_json::json!({
+            "id": 123,
+            "date": 1700000000,
+            "text": "документ #doc",
+            "attachments": [
+                {
+                    "type": "doc",
+                    "doc": {
+                        "owner_id": 1,
+                        "id": 2,
+                        "title": "файл",
+                        "size": 100,
+                        "ext": "doc",
+                        "url": "http://example.com/f.doc"
+                    }
+                }
+            ]
+        });
+        let item = provider.extract_docs_from_message(&msg, "peer1").unwrap();
+        assert_eq!(item.doc_key, "vk_default:doc1_2");
+        assert_eq!(item.msg_id, 123);
+        assert_eq!(item.tags, vec!["#doc"]);
+        assert_eq!(item.size, 100);
+    }
+}
+
+
