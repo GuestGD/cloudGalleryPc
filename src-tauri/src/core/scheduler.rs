@@ -125,6 +125,13 @@ impl Scheduler {
         let _ = self.emit_status(app_handle).await;
 
         let since = self.db.get_sync_cursor(&self.vault_id).unwrap_or(0);
+        // Сбросить застрявшие с ошибкой элементы в pending, чтобы при повторном
+        // запуске («Проверить сейчас» / «Повторить ошибки») они обновили URL
+        // и начали скачиваться вместо того, чтобы застревать в ошибке.
+        let reset_n = self.db.reset_errors_to_pending(&self.vault_id).unwrap_or(0);
+        if reset_n > 0 {
+            eprintln!("[Sync] Сброшено {} элементов из error в pending", reset_n);
+        }
         let peer_id = self.peer_id.read().unwrap().clone();
         eprintln!(
             "[Sync] Start sync for peer_id={}, since={}",
@@ -169,7 +176,7 @@ impl Scheduler {
                 date: it.date,
                 text: it.text.clone(),
                 tags_json: serde_json::to_string(&it.tags).unwrap_or_default(),
-                url: String::new(),
+                url: it.url.clone(),
                 provider_meta_json: serde_json::to_string(&it.provider_meta).unwrap_or_default(),
             });
         }
@@ -183,9 +190,27 @@ impl Scheduler {
             eprintln!("[Sync] Upserted items into DB: total new = 0");
         }
 
+        let mut pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
+        if pending.is_empty() {
+            let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+            if stats.error_count > 0 {
+                let n = self.db.reset_errors_to_pending(&self.vault_id).unwrap_or(0);
+                eprintln!(
+                    "[Sync] В очереди пусто, но есть {} файлов со статусом error — сбрасываем их в pending и перезапускаем скачивание",
+                    n
+                );
+                pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
+            }
+        }
+        eprintln!(
+            "[Sync] Queueing downloads: {} items",
+            pending.len()
+        );
+
         {
             let mut s = self.state.lock().await;
             s.status = "downloading".into();
+            s.active_downloads = pending.len();
             let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
             s.total_items = stats.total_items;
             s.downloaded_count = stats.downloaded_count;
@@ -198,18 +223,18 @@ impl Scheduler {
             let _ = self.emit_status(app_handle).await;
         }
 
-        let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
-        eprintln!(
-            "[Sync] Queueing downloads: {} items",
-            pending.len()
-        );
         if !pending.is_empty() {
-            self.downloader.download_queue(pending).await;
+            self.downloader
+                .download_queue(pending, Some(self.on_complete_callback(app_handle.clone())))
+                .await;
         }
 
+        // download_queue await'ит все download-handles — очередь полностью завершена,
+        // только теперь переводим в "idle" ("Спящий режим").
         {
             let mut s = self.state.lock().await;
             s.status = "idle".into();
+            s.active_downloads = 0;
             let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
             s.total_items = stats.total_items;
             s.downloaded_count = stats.downloaded_count;
@@ -229,7 +254,32 @@ impl Scheduler {
         let n = self.db.reset_errors_to_pending(&self.vault_id).unwrap_or(0);
         if n > 0 {
             let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
-            self.downloader.download_queue(pending).await;
+            {
+                let mut s = self.state.lock().await;
+                s.status = "downloading".into();
+                s.active_downloads = pending.len();
+                let _ = self.state_tx.send(s.clone());
+            }
+            let _ = self.emit_status(app_handle).await;
+            if !pending.is_empty() {
+                self.downloader
+                    .download_queue(pending, Some(self.on_complete_callback(app_handle.clone())))
+                    .await;
+            }
+            {
+                let mut s = self.state.lock().await;
+                s.status = "idle".into();
+                s.active_downloads = 0;
+                let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+                s.total_items = stats.total_items;
+                s.downloaded_count = stats.downloaded_count;
+                s.pending_count = stats.pending_count;
+                s.deleted_locally_count = stats.deleted_locally_count;
+                s.error_count = stats.error_count;
+                s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
+                drop(s);
+                let _ = self.state_tx.send(self.state.lock().await.clone());
+            }
         }
         self.emit_status(app_handle).await;
         Ok(())
@@ -239,7 +289,32 @@ impl Scheduler {
         let n = self.db.reset_deleted_locally_to_pending(&self.vault_id).unwrap_or(0);
         if n > 0 {
             let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
-            self.downloader.download_queue(pending).await;
+            {
+                let mut s = self.state.lock().await;
+                s.status = "downloading".into();
+                s.active_downloads = pending.len();
+                let _ = self.state_tx.send(s.clone());
+            }
+            let _ = self.emit_status(app_handle).await;
+            if !pending.is_empty() {
+                self.downloader
+                    .download_queue(pending, Some(self.on_complete_callback(app_handle.clone())))
+                    .await;
+            }
+            {
+                let mut s = self.state.lock().await;
+                s.status = "idle".into();
+                s.active_downloads = 0;
+                let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+                s.total_items = stats.total_items;
+                s.downloaded_count = stats.downloaded_count;
+                s.pending_count = stats.pending_count;
+                s.deleted_locally_count = stats.deleted_locally_count;
+                s.error_count = stats.error_count;
+                s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
+                drop(s);
+                let _ = self.state_tx.send(self.state.lock().await.clone());
+            }
         }
         self.emit_status(app_handle).await;
         Ok(())
@@ -261,6 +336,62 @@ impl Scheduler {
         };
         let mut throttler = self.throttler.lock().await;
         let _ = throttler.emit_if_ready(app_handle, "sync:status", event);
+    }
+
+    /// Один файл завершён (успех или ошибка): уменьшить active_downloads
+    /// и разослать обновлённые счётчики в UI.
+    pub async fn item_completed(&self, app_handle: &tauri::AppHandle) {
+        let mut s = self.state.lock().await;
+        if s.active_downloads > 0 {
+            s.active_downloads -= 1;
+        }
+        let state = s.clone();
+        drop(s);
+        let _ = self.state_tx.send(state.clone());
+        let _ = self.emit_status(app_handle).await;
+    }
+
+    /// Создать callback, который downloader вызывает после завершения каждого
+    /// файла (успех или ошибка). Уменьшает active_downloads и шлёт emit_status.
+    fn on_complete_callback(&self, app_handle: tauri::AppHandle) -> Arc<dyn Fn() + Send + Sync> {
+        let state = Arc::clone(&self.state);
+        let state_tx = self.state_tx.clone();
+        let db = Arc::clone(&self.db);
+        let vault_id = self.vault_id.clone();
+        let throttler = Arc::clone(&self.throttler);
+        let app_handle = Arc::new(app_handle);
+        Arc::new(move || {
+            let app_handle = Arc::clone(&app_handle);
+            let state = Arc::clone(&state);
+            let state_tx = state_tx.clone();
+            let db = Arc::clone(&db);
+            let vault_id = vault_id.clone();
+            let throttler = Arc::clone(&throttler);
+            tokio::spawn(async move {
+                {
+                    let mut s = state.lock().await;
+                    if s.active_downloads > 0 {
+                        s.active_downloads -= 1;
+                    }
+                    let _ = state_tx.send(s.clone());
+                }
+                let stats = db.get_stats(&vault_id).unwrap_or_default();
+                let s = state.lock().await.clone();
+                let event = SyncStatusEvent {
+                    state: s.status,
+                    total_items: stats.total_items,
+                    downloaded_count: stats.downloaded_count,
+                    pending_count: stats.pending_count,
+                    deleted_locally_count: stats.deleted_locally_count,
+                    error_count: stats.error_count,
+                    active_downloads: s.active_downloads,
+                    last_sync_at: s.last_sync_at,
+                    last_error: s.last_error,
+                };
+                let mut t = throttler.lock().await;
+                let _ = t.emit_if_ready(&app_handle, "sync:status", event);
+            });
+        })
     }
 
     pub async fn run_loop(

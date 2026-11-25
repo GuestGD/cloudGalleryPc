@@ -234,6 +234,15 @@ impl Db {
         Ok(())
     }
 
+    pub fn update_item_url(&self, item_key: &str, url: &str) -> rusqlite::Result<()> {
+        let conn = open_db(&self.db_path)?;
+        conn.execute(
+            "UPDATE cloud_items SET url = ?1, url_fetched_at = ?2 WHERE item_key = ?3",
+            params![url, now_ts(), item_key],
+        )?;
+        Ok(())
+    }
+
     pub fn mark_deleted_locally(&self, item_key: &str) -> rusqlite::Result<()> {
         let conn = open_db(&self.db_path)?;
         conn.execute(

@@ -187,6 +187,11 @@ h3 {
   overflow: hidden;
 }
 
+.recent h3 {
+  margin: 16px 0 8px 4px;
+  padding: 0 16px;
+}
+
 .recent table {
   width: 100%;
   border-collapse: collapse;
@@ -220,6 +225,19 @@ h3 {
 .item-status.pending { color: var(--wait); background: #4a4a1a; }
 .item-status.error { color: var(--err); background: #4a1a1a; }
 .item-status.deleted_locally { color: var(--muted); background: #2a2a2a; }
+
+.downloading-banner {
+  background: #1a3a5a;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  color: var(--accent);
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  font-size: 0.9rem;
+  display: flex;
+  gap: 10px;
+  align-items: center;
+}
 
 /* Настройки */
 .form-section {

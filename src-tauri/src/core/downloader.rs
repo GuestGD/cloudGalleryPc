@@ -1,5 +1,5 @@
 use crate::core::organizer::build_download_path;
-use crate::providers::CloudProvider;
+use crate::providers::{CloudProvider, ProviderError};
 use crate::storage::db::{CloudItemRow, Db};
 use serde_json;
 use std::path::Path;
@@ -91,7 +91,11 @@ impl Downloader {
         let _ = self.cancel_tx.send(false);
     }
 
-    pub async fn download_queue(&self, items: Vec<CloudItemRow>) {
+    pub async fn download_queue(
+        &self,
+        items: Vec<CloudItemRow>,
+        on_complete: Option<Arc<dyn Fn() + Send + Sync>>,
+    ) {
         // Убедиться, что папка загрузок существует на диске.
         let download_dir = self.download_dir.read().unwrap().clone();
         if !download_dir.is_empty() {
@@ -124,9 +128,18 @@ impl Downloader {
                 cancel_tx: self.cancel_tx.clone(),
             };
             let mut cancel_rx = self.cancel_tx.subscribe();
+            let on_complete = on_complete.clone();
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                let _ = dl.download_one(item, &mut cancel_rx).await;
+                let res = dl.download_one(item.clone(), &mut cancel_rx).await;
+                if let Err(ref e) = res {
+                    eprintln!("[Downloader Error] '{}': {}", item.title, e);
+                }
+                // Сообщить планировщику, что файл завершён (успех или ошибка),
+                // чтобы счётчики в UI обновились в реальном времени.
+                if let Some(cb) = &on_complete {
+                    cb();
+                }
             }));
         }
         for h in handles {
@@ -162,21 +175,41 @@ impl Downloader {
 
         let token = self.token.read().unwrap().clone();
         let peer_id = self.peer_id.read().unwrap().clone();
-        // Получить актуальный URL.
-        let url = if item.url.is_empty() {
+        if peer_id.trim().is_empty() {
+            let msg = "peer_id не задан — невозможно обновить URL документа".to_string();
+            eprintln!("[Downloader Error] '{}': {}", item.title, msg);
+            let _ = self.db.mark_error(&item.item_key, &msg);
+            return Err(msg);
+        }
+        // Если URL уже сохранён при синхронизации — качаем сразу по нему,
+        // не обращаясь к VK API.
+        let mut url = item.url.clone();
+        if url.is_empty() {
             let refreshed = self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await;
             match refreshed {
-                Ok(v) => v.into_iter().find(|(id, _)| *id == item.msg_id).map(|(_, u)| u),
-                Err(e) => return Err(format!("refresh_urls: {}", e)),
+                Ok(v) => {
+                    if let Some((_, fresh_url)) =
+                        v.into_iter().find(|(id, _)| *id == item.msg_id)
+                    {
+                        // Сохраняем свежий URL в базе, чтобы при повторных запусках
+                        // не запрашивать его у VK API заново.
+                        let _ = self.db.update_item_url(&item.item_key, &fresh_url);
+                        url = fresh_url;
+                    } else {
+                        let msg = "не удалось получить URL документа".to_string();
+                        eprintln!("[Downloader Error] '{}': {}", item.title, msg);
+                        let _ = self.db.mark_error(&item.item_key, &msg);
+                        return Err(msg);
+                    }
+                }
+                Err(e) => {
+                    let msg = format!("refresh_urls: {}", e);
+                    eprintln!("[Downloader Error] '{}': {}", item.title, msg);
+                    let _ = self.db.mark_error(&item.item_key, &msg);
+                    return Err(msg);
+                }
             }
-        } else {
-            Some(item.url.clone())
-        };
-
-        let mut url = match url {
-            Some(u) => u,
-            None => return Err("не удалось получить URL документа".into()),
-        };
+        }
 
         let download_dir = self.download_dir.read().unwrap().clone();
         let organize_mode = self.organize_mode.read().unwrap().clone();
@@ -194,14 +227,21 @@ impl Downloader {
         );
         let part_path = format!("{}{}", final_path.display(), PART_SUFFIX);
 
+        // Родительские подпапки должны существовать на диске перед созданием .part файла,
+        // иначе download_stream упадёт с "cannot create part file".
+        if let Some(parent) = final_path.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| format!("Не удалось создать папку {:?}: {}", parent, e))?;
+        }
+
         eprintln!(
             "[Downloader] Starting download: {} -> {}",
             item.title, final_path.display()
         );
 
-        let mut attempts: u32 = 0;
+        let mut url_refreshed = false;
         loop {
-            attempts += 1;
             if *cancel_rx.borrow() {
                 let _ = fs::remove_file(&part_path).await;
                 return Err("отменено пользователем".into());
@@ -211,10 +251,18 @@ impl Downloader {
             match res {
                 Ok(size) => {
                     if size == 0 {
-                        return Err("скачан пустой файл".into());
+                        let _ = fs::remove_file(&part_path).await;
+                        let msg = "скачан пустой файл".to_string();
+                        eprintln!("[Downloader Error] '{}': {}", item.title, msg);
+                        let _ = self.db.mark_error(&item.item_key, &msg);
+                        return Err(msg);
                     }
                     if let Err(e) = fs::rename(&part_path, &final_path).await {
-                        return Err(format!("rename error: {}", e));
+                        let _ = fs::remove_file(&part_path).await;
+                        let msg = format!("rename error: {}", e);
+                        eprintln!("[Downloader Error] '{}': {}", item.title, msg);
+                        let _ = self.db.mark_error(&item.item_key, &msg);
+                        return Err(msg);
                     }
                     let _ = self.db.mark_downloaded(&item.item_key, final_path.to_str().unwrap_or(""));
                     eprintln!(
@@ -223,49 +271,54 @@ impl Downloader {
                     );
                     return Ok(());
                 }
-                Err(crate::providers::ProviderError::Network(msg))
-                | Err(crate::providers::ProviderError::Fatal(msg)) => {
+                Err(e) => {
+                    let msg = provider_error_message(&e);
                     let lower = msg.to_lowercase();
-                    if (lower.contains("403") || lower.contains("404")) && attempts == 1 {
-                        if let Ok(v) = self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await {
-                            if let Some((_, new_url)) = v.into_iter().find(|(id, _)| *id == item.msg_id) {
-                                let _ = fs::remove_file(&part_path).await;
-                                // повторим с новым URL
-                                url = new_url;
-                                continue;
+                    let is_expired = lower.contains("403") || lower.contains("404") || lower.contains("url expired");
+
+                    if is_expired && !url_refreshed {
+                        if let Ok(v) =
+                            self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await
+                        {
+                            if let Some((_, fresh_url)) =
+                                v.into_iter().find(|(id, _)| *id == item.msg_id)
+                            {
+                                if fresh_url != url {
+                                    let _ = fs::remove_file(&part_path).await;
+                                    eprintln!(
+                                        "[Downloader] Refreshed expired URL for '{}', retrying...",
+                                        item.title
+                                    );
+                                    let _ = self.db.update_item_url(&item.item_key, &fresh_url);
+                                    url_refreshed = true;
+                                    url = fresh_url;
+                                    continue;
+                                }
                             }
                         }
                     }
+
                     let _ = fs::remove_file(&part_path).await;
+                    eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                     let _ = self.db.mark_error(&item.item_key, &msg);
                     return Err(msg);
-                }
-                Err(crate::providers::ProviderError::UrlExpired) => {
-                    if attempts == 1 {
-                        if let Ok(v) = self.provider.refresh_urls(&token, &peer_id, &[item.msg_id]).await {
-                            if let Some((_, new_url)) = v.into_iter().find(|(id, _)| *id == item.msg_id) {
-                                let _ = fs::remove_file(&part_path).await;
-                                url = new_url;
-                                continue;
-                            }
-                        }
-                    }
-                    let _ = fs::remove_file(&part_path).await;
-                    let _ = self.db.mark_error(&item.item_key, "url expired");
-                    return Err("url expired".into());
-                }
-                Err(e) => {
-                    let _ = fs::remove_file(&part_path).await;
-                    let err_txt = format!("{:?}", e);
-                    let _ = self.db.mark_error(&item.item_key, &err_txt);
-                    return Err(err_txt);
                 }
             }
     }
 }
 
+}
 
+fn provider_error_message(e: &ProviderError) -> String {
+    match e {
+        ProviderError::Network(s) | ProviderError::Fatal(s) => s.clone(),
+        ProviderError::UrlExpired => "url expired".to_string(),
+        ProviderError::RateLimited { retry_after_secs } => {
+            format!("rate limited, retry after {retry_after_secs} seconds")
         }
+        ProviderError::NotFound => "not found".to_string(),
+    }
+}
 
 /// Очистка осиротевших .part файлов в директории загрузок.
 pub async fn cleanup_part_files(download_dir: &str) {

@@ -15,6 +15,7 @@ pub struct RemoteDocItem {
     pub text: String,
     pub tags: Vec<String>,
     pub msg_id: i64,
+    pub url: String,
     pub provider_meta: Value,
 }
 

@@ -10,7 +10,7 @@ use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
 
 const API_URL: &str = "https://api.vk.com/method/";
-const API_V: &str = "5.131";
+const API_VERSION: &str = "5.131";
 const REQUEST_TIMEOUT_SECS: u64 = 30;
 const EXECUTE_BATCH_PAUSE_MS: u64 = 250;
 const REFRESH_BATCH_SIZE: usize = 100;
@@ -28,6 +28,9 @@ pub struct VkProvider {
 impl VkProvider {
     pub fn new() -> Self {
         let client = reqwest::Client::builder()
+            .user_agent(
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            )
             .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
             .build()
             .expect("не удалось создать reqwest client");
@@ -42,7 +45,7 @@ impl VkProvider {
     ) -> ProviderResult<Value> {
         let mut req_params = params.to_vec();
         req_params.push(("access_token".into(), access_token.to_string()));
-        req_params.push(("v".into(), API_V.to_string()));
+        req_params.push(("v".into(), API_VERSION.to_string()));
 
         let mut backoff_ms: u64 = 500;
         for _attempt in 1..=5 {
@@ -92,12 +95,17 @@ impl VkProvider {
         Err(ProviderError::Fatal("VK API failed after retries".into()))
     }
 
-    fn doc_download_url(doc: &Value) -> Option<String> {
-        let url = doc.get("url")?.as_str()?;
-        Some(Self::normalize_url(url))
+    pub fn normalize_url(url: &str) -> String {
+        if url.starts_with("http://") {
+            return format!("https://{}", &url["http://".len()..]);
+        }
+        url.to_string()
     }
 
-    pub fn normalize_url(url: &str) -> String {
+    pub fn normalize_vk_url(url: &str) -> String {
+        if url.is_empty() {
+            return String::new();
+        }
         if url.starts_with("http://") {
             return format!("https://{}", &url["http://".len()..]);
         }
@@ -177,6 +185,8 @@ impl VkProvider {
                 .and_then(|e| e.as_str())
                 .unwrap_or("bin")
                 .to_string();
+            let raw_url = doc.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url = Self::normalize_vk_url(raw_url);
 
             return Some(RemoteDocItem {
                 doc_key: format!("vk_default:doc{}_{}", owner_id, doc_id),
@@ -189,6 +199,7 @@ impl VkProvider {
                 text,
                 tags,
                 msg_id,
+                url,
                 provider_meta: serde_json::json!({"peer_id": peer_id, "owner_id": owner_id, "doc_id": doc_id}),
             });
         }
@@ -435,35 +446,60 @@ impl CloudProvider for VkProvider {
 
 
     async fn refresh_urls(&self, token: &str, peer_id: &str, msg_ids: &[i64]) -> ProviderResult<Vec<(i64, String)>> {
+        if peer_id.trim().is_empty() {
+            eprintln!("[VK Error] peer_id is empty in refresh_urls!");
+            return Err(ProviderError::Fatal("peer_id is empty in refresh_urls".into()));
+        }
         let mut out: Vec<(i64, String)> = Vec::new();
         for chunk in msg_ids.chunks(REFRESH_BATCH_SIZE) {
-            let ids_str: Vec<String> = chunk.iter().map(|i| i.to_string()).collect();
+            let ids_joined = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
+            // Для сообществ в ВК передаём и cmids, и message_ids, а также peer_id
             let resp = self
                 .api_call(
-                    "messages.getById",
+                    "messages.getByConversationMessageId",
                     &[
-                        ("message_ids".into(), ids_str.join(",")),
+                        ("conversation_message_ids".into(), ids_joined.clone()),
                         ("peer_id".into(), peer_id.to_string()),
                     ],
                     token,
                 )
-                .await?;
-            let messages = resp
-                .get("response")
-                .and_then(|r| r.as_array())
-                .cloned()
-                .unwrap_or_default();
-            for msg_val in messages {
-                let msg_id = msg_val.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let attachments = msg_val.get("attachments").and_then(|a| a.as_array()).cloned().unwrap_or_default();
-                for att in attachments {
-                    let att_type = att.get("type").and_then(|v| v.as_str()).unwrap_or("");
-                    if att_type != "doc" {
-                        continue;
-                    }
-                    if let Some(doc) = att.get("doc") {
-                        if let Some(url) = Self::doc_download_url(doc) {
-                            out.push((msg_id, url));
+                .await;
+
+            let resp = match resp {
+                Ok(r) => r,
+                Err(_) => {
+                    // Fallback на messages.getById с cmids
+                    self.api_call(
+                        "messages.getById",
+                        &[
+                            ("cmids".into(), ids_joined.clone()),
+                            ("peer_id".into(), peer_id.to_string()),
+                        ],
+                        token,
+                    )
+                    .await?
+                }
+            };
+
+            if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+                for msg in items {
+                    let msg_id = msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let cmid = msg.get("conversation_message_id").and_then(|v| v.as_i64()).unwrap_or(0);
+                    let effective_id = if msg_id > 0 { msg_id } else { cmid };
+                    if let Some(attachments) = msg.get("attachments").and_then(|v| v.as_array()) {
+                        for att in attachments {
+                            if att.get("type").and_then(|v| v.as_str()) == Some("doc") {
+                                if let Some(doc) = att.get("doc") {
+                                    let raw_url = doc.get("url").and_then(|v| v.as_str()).unwrap_or("");
+                                    let clean_url = Self::normalize_vk_url(raw_url);
+                                    if !clean_url.is_empty() {
+                                        out.push((effective_id, clean_url.clone()));
+                                        if msg_id > 0 && cmid > 0 {
+                                            out.push((cmid, clean_url));
+                                        }
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -485,6 +521,10 @@ impl CloudProvider for VkProvider {
             .send()
             .await
             .map_err(|e| ProviderError::Network(e.to_string()))?;
+
+        if !resp.status().is_success() {
+            return Err(ProviderError::Fatal(format!("HTTP {}", resp.status())));
+        }
 
         let total_size = resp.content_length().unwrap_or(0);
         let mut stream = resp.bytes_stream();
@@ -567,6 +607,7 @@ mod tests {
         assert_eq!(item.msg_id, 123);
         assert_eq!(item.tags, vec!["#doc"]);
         assert_eq!(item.size, 100);
+        assert_eq!(item.url, "https://example.com/f.doc");
     }
 }
 

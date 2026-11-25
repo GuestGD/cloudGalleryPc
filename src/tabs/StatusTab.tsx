@@ -117,6 +117,22 @@ export default function StatusTab() {
         </div>
       </div>
 
+      {status.state === "downloading" && (
+        <div className="downloading-banner">
+          <strong>Скачивание файлов…</strong>
+          <span>{status.active_downloads} загрузок в процессе</span>
+        </div>
+      )}
+
+      {status.active_downloads > 0 && (
+        <div className="status-card" style={{ marginTop: 16 }}>
+          <h3>Активные загрузки</h3>
+          <div style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
+            {status.active_downloads} файл(ов) скачивается в данный момент
+          </div>
+        </div>
+      )}
+
       <div className="counters">
         <div className="counter">
           <div className="value">{status.total_items}</div>
