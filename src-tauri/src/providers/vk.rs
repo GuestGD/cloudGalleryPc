@@ -303,7 +303,13 @@ impl CloudProvider for VkProvider {
         let mut items: Vec<RemoteDocItem> = Vec::new();
 
         if since_msg_id == 0 {
+            eprintln!(
+                "[Sync] Full history sync: since=0, peer_id={}, starting from offset 0",
+                peer_id
+            );
             let mut offset: i64 = 0;
+            let mut total_fetched: usize = 0;
+            let mut total_docs: usize = 0;
             loop {
                 let code = r#"
                     var items = [];
@@ -325,23 +331,42 @@ impl CloudProvider for VkProvider {
                     .cloned()
                     .unwrap_or_default();
                 if batch_items.is_empty() {
+                    eprintln!(
+                        "[Sync] Full history sync: no more items at offset {}, done",
+                        offset
+                    );
                     break;
                 }
                 let batch_len = batch_items.len();
+                total_fetched += batch_len;
                 for msg_val in batch_items {
                     if let Some(item) = self.extract_docs_from_message(&msg_val, peer_id) {
+                        total_docs += 1;
                         items.push(item);
                     }
                 }
+                eprintln!(
+                    "[Sync] Fetched batch: {} messages, found {} doc attachments so far",
+                    batch_len, total_docs
+                );
                 if batch_len < 200 {
                     break;
                 }
                 offset += batch_len as i64;
                 tokio::time::sleep(Duration::from_millis(EXECUTE_BATCH_PAUSE_MS)).await;
             }
+            eprintln!(
+                "[Sync] Full history sync complete: {} total messages, {} doc attachments",
+                total_fetched, total_docs
+            );
         } else {
-
+            eprintln!(
+                "[Sync] Incremental sync: since={}, peer_id={}",
+                since_msg_id, peer_id
+            );
             let mut offset: i64 = 0;
+            let mut total_fetched: usize = 0;
+            let mut total_docs: usize = 0;
             loop {
                 let resp = self
                     .api_call(
@@ -363,28 +388,46 @@ impl CloudProvider for VkProvider {
                     .unwrap_or_default();
 
                 if items_arr.is_empty() {
+                    eprintln!(
+                        "[Sync] Incremental sync: no more items at offset {}, done",
+                        offset
+                    );
                     break;
                 }
 
                 let arr_len = items_arr.len();
+                total_fetched += arr_len;
                 let mut stop = false;
                 for msg_val in items_arr {
                     let msg_id = msg_val.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                     if msg_id <= since_msg_id {
+                        eprintln!(
+                            "[Sync] Incremental sync: reached cursor msg_id={} <= since={}, stopping",
+                            msg_id, since_msg_id
+                        );
                         stop = true;
                         break;
                     }
                     if let Some(item) = self.extract_docs_from_message(&msg_val, peer_id) {
+                        total_docs += 1;
                         items.push(item);
                     }
                 }
 
+                eprintln!(
+                    "[Sync] Fetched batch: {} messages, found {} doc attachments so far",
+                    arr_len, total_docs
+                );
                 if stop || arr_len < 200 {
                     break;
                 }
                 offset += arr_len as i64;
                 tokio::time::sleep(Duration::from_millis(EXECUTE_BATCH_PAUSE_MS)).await;
             }
+            eprintln!(
+                "[Sync] Incremental sync complete: {} total messages, {} doc attachments",
+                total_fetched, total_docs
+            );
         }
 
         Ok(items)

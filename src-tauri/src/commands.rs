@@ -80,16 +80,49 @@ pub async fn save_settings(
     input: SettingsInput,
     vk_token: Option<String>,
 ) -> Result<SettingsOutput, String> {
-    // Сохраняем токен в keyring только если передан непустой новый токен.
-    if let Some(ref token) = vk_token {
-        if !token.is_empty() {
-            Secrets::set_token(token).map_err(|e| e.to_string())?;
-            // Обновить токен в downloader/scheduler (в памяти).
-            state.downloader.update_token(token.clone());
-            state.scheduler.update_token(token.clone());
-        }
-    }
+    // Валидация обязательных полей.
+    let config_for_validation = AppConfig {
+        download_dir: input.download_dir.clone(),
+        group_id: input.group_id.clone(),
+        peer_id: input.peer_id.clone(),
+        interval_minutes: input.interval_minutes,
+        max_concurrent_downloads: input.max_concurrent_downloads,
+        start_minimized: input.start_minimized,
+        redownload_deleted_locally: input.redownload_deleted_locally,
+        organize_mode: input.organize_mode.clone(),
+    };
+    config_for_validation.validate().map_err(|e| e)?;
 
+    // Определяем эффективный токен:
+    // - если передан непустой новый токен — сохраняем его в keyring и используем дальше;
+    // - если передан None/пустая строка — берём существующий из keyring / state.token.
+    let effective_token: String = match vk_token {
+        Some(t) if !t.trim().is_empty() => {
+            // Сохраняем новый токен в Windows Credential Manager.
+            Secrets::set_token(t.trim()).map_err(|e| format!("Не удалось сохранить токен в ключniku Windows: {}", e))?;
+            // Обновить токен в AppState, scheduler и downloader (в памяти).
+            {
+                let mut st = state.token.lock().await;
+                *st = Some(t.trim().to_string());
+            }
+            state.downloader.update_token(t.trim().to_string());
+            state.scheduler.update_token(t.trim().to_string());
+            t.trim().to_string()
+        }
+        _ => {
+            // Попробовать взять существующий токен из keyring.
+            match Secrets::get_token() {
+                Ok(Some(existing)) => existing,
+                Ok(None) => {
+                    // Токена нигде нет — ошибка.
+                    return Err("Укажите VK_TOKEN".into());
+                }
+                Err(e) => return Err(format!("Ошибка чтения токена: {}", e)),
+            }
+        }
+    };
+
+    // Сохраняем несекретный конфиг.
     let config = AppConfig {
         download_dir: input.download_dir.clone(),
         group_id: input.group_id.clone(),
@@ -101,6 +134,7 @@ pub async fn save_settings(
         organize_mode: input.organize_mode.clone(),
     };
     config.save(&state.app_data_dir).map_err(|e| e)?;
+
     // upsert vault в БД с конфигом.
     state.db.upsert_vault(VAULT_ID, "vk", "VK Cloud", &serde_json::to_string(&config).unwrap_or_default(), "0")
         .map_err(|e| e.to_string())?;
@@ -111,6 +145,9 @@ pub async fn save_settings(
     state.downloader.update_peer_id(input.peer_id.clone());
     state.downloader.update_download_dir(input.download_dir.clone());
     state.downloader.update_redownload_deleted_locally(input.redownload_deleted_locally);
+    state.downloader.update_organize_mode(input.organize_mode.clone());
+
+    let _ = effective_token;
 
     Ok(SettingsOutput {
         download_dir: config.download_dir,

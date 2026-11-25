@@ -1,6 +1,6 @@
 use std::path::{Path, PathBuf};
 
-/// Windows-недопустимые символы в имени файла.
+/// Windows-недопустимые символы в имени файла/папки.
 const INVALID_CHARS: &[char] = &[
     '\\', '/', ':', '*', '?', '"', '<', '>', '|', '#', '%',
 ];
@@ -49,6 +49,57 @@ pub fn sanitize_filename(name: &str) -> String {
     format!("{}{}", truncated, ext)
 }
 
+/// Очистить имя папки для Windows: убрать недопустимые символы, зарезервированные имена,
+/// обрезать длину. Возвращает "Other" для пустого результата.
+pub fn sanitize_folder_name(name: &str) -> String {
+    let name = name.trim();
+    if name.is_empty() {
+        return "Other".to_string();
+    }
+    let base: String = name.chars().filter(|c| !INVALID_CHARS.contains(c)).collect();
+    let base = base.trim().trim_end_matches('.').trim_end_matches(' ');
+    if base.is_empty() {
+        "Other".to_string()
+    } else if RESERVED_NAMES.contains(&base.to_uppercase().as_str()) {
+        format!("{}_folder", base)
+    } else {
+        base.to_string()
+    }
+}
+
+/// Извлечь имя папки-источника из первых тегов вида #dir_<name>.
+/// Если такого тега нет — возвращает "Other".
+fn extract_dir_from_tags(tags: &[String]) -> String {
+    for tag in tags {
+        if let Some(name) = tag.strip_prefix("#dir_") {
+            if !name.is_empty() {
+                return sanitize_folder_name(name);
+            }
+        }
+    }
+    "Other".to_string()
+}
+
+/// Извлечь папку даты из тега #dYYYY_MM (где после #d сразу цифры),
+/// а если такого тега нет — сформировать d{YYYY}_{MM} по Unix-таймстампу.
+fn extract_date_folder(tags: &[String], date_ts: i64) -> String {
+    for tag in tags {
+        // Тег должен начинаться с #d, а следующий символ — цифра (чтобы не совпасть с #dir_).
+        // Возвращаем строку без ведущего #, т.е. "d2025_12".
+        if let Some(rest) = tag.strip_prefix('#') {
+            if rest.starts_with('d') && rest.len() > 1 && rest.chars().nth(1).unwrap().is_ascii_digit() {
+                return rest.to_string();
+            }
+        }
+    }
+    // Приближённый расчет YYYY_MM без зависимости от chrono.
+    let secs = date_ts as i64;
+    let days = secs / 86400;
+    let year = 1970 + (days / 365) as i32;
+    let month = 1 + ((days % 365) / 30) as u32;
+    format!("d{:04}_{:02}", year, month)
+}
+
 /// Разрешить коллизию имён: если файл существует, добавить суффикс __{doc_key}.
 pub fn resolve_collision(path: &Path, doc_key: &str) -> PathBuf {
     if !path.exists() {
@@ -80,6 +131,13 @@ pub fn resolve_collision(path: &Path, doc_key: &str) -> PathBuf {
 }
 
 /// Построить итоговый путь для скачивания в зависимости от organize_mode.
+///
+/// Режимы:
+/// - `"flat"` — все файлы прямо в `download_dir` (с суффиксом коллизии при совпадении имён).
+/// - `"by_dir_date"` (и алиас `"by_date_dir"`) —
+///   `<download_dir>/<папка_источника>/<dYYYY_MM>/<файл>`.
+///   Папка источника берётся из первого тега `#dir_<name>` (или `"Other"`),
+///   дата — из тега `#dYYYY_MM` (или формируется по `date_ts`).
 pub fn build_download_path(
     download_dir: &str,
     organize_mode: &str,
@@ -87,13 +145,15 @@ pub fn build_download_path(
     item_ext: &str,
     doc_key: &str,
     date_ts: i64,
+    tags: &[String],
 ) -> PathBuf {
-    let dir = match organize_mode {
-        "by_date_dir" => {
-            let date = chrono_date_from_ts(date_ts);
-            PathBuf::from(download_dir).join(date)
+    let base_dir = match organize_mode {
+        "by_dir_date" | "by_date_dir" => {
+            let dir_name = extract_dir_from_tags(tags);
+            let date_folder = extract_date_folder(tags, date_ts);
+            PathBuf::from(download_dir).join(dir_name).join(date_folder)
         }
-        _ => PathBuf::from(download_dir),
+        _ => PathBuf::from(download_dir), // "flat" и любое неизвестное значение
     };
 
     let base_name = if item_title.is_empty() { "unnamed" } else { item_title };
@@ -104,18 +164,8 @@ pub fn build_download_path(
         format!("{}{}", safe, item_ext)
     };
 
-    let full = dir.join(name_with_ext);
+    let full = base_dir.join(name_with_ext);
     resolve_collision(&full, doc_key)
-}
-
-fn chrono_date_from_ts(ts: i64) -> String {
-    // Простое представление даты без зависимости от chrono: YYYY-MM-DD.
-    let secs = ts as i64;
-    let days = secs / 86400;
-    let year = 1970 + (days / 365) as i32; // приближённо, достаточно для имени папки
-    let month = 1 + ((days % 365) / 30) as u32;
-    let day = 1 + (days % 30) as u32;
-    format!("{:04}-{:02}-{:02}", year, month, day)
 }
 
 #[cfg(test)]
@@ -167,14 +217,86 @@ mod tests {
 
     #[test]
     fn test_build_download_path_flat() {
-        let path = build_download_path("/downloads", "flat", "фото", ".jpg", "doc1_2", 0);
+        let tags: Vec<String> = vec![];
+        let path = build_download_path("/downloads", "flat", "фото", ".jpg", "doc1_2", 0, &tags);
         assert_eq!(path.parent().unwrap().to_string_lossy(), "/downloads");
         assert!(path.to_string_lossy().contains(".jpg"));
     }
 
     #[test]
-    fn test_build_download_path_by_date() {
-        let path = build_download_path("/downloads", "by_date_dir", "фото", ".jpg", "doc1_2", 1700000000);
-        assert!(path.to_string_lossy().contains("2023"), "path: {:?}", path);
+    fn test_build_download_path_by_dir_date() {
+        let tags = vec!["#dir_Camera".to_string(), "#d2025_12".to_string()];
+        let path = build_download_path(
+            "/downloads",
+            "by_dir_date",
+            "photo",
+            ".jpg",
+            "doc1_2",
+            1735689600,
+            &tags,
+        );
+        let path_str = path.to_string_lossy().to_string();
+        assert!(path_str.contains("Camera"), "path: {}", path_str);
+        assert!(path_str.contains("d2025_12"), "path: {}", path_str);
+        assert!(path_str.contains("photo.jpg"), "path: {}", path_str);
+    }
+
+    #[test]
+    fn test_build_download_path_by_date_dir_alias() {
+        let tags = vec!["#dir_Camera".to_string(), "#d2025_12".to_string()];
+        let path = build_download_path(
+            "/downloads",
+            "by_date_dir", // алиас, должен работать так же
+            "photo",
+            ".jpg",
+            "doc1_2",
+            1735689600,
+            &tags,
+        );
+        let path_str = path.to_string_lossy().to_string();
+        assert!(path_str.contains("Camera"), "path: {}", path_str);
+        assert!(path_str.contains("d2025_12"), "path: {}", path_str);
+        assert!(path_str.contains("photo.jpg"), "path: {}", path_str);
+    }
+
+    #[test]
+    fn test_build_download_path_flat_ignores_tags() {
+        let tags = vec!["#dir_Camera".to_string(), "#d2025_12".to_string()];
+        let path = build_download_path(
+            "/downloads",
+            "flat",
+            "photo",
+            ".jpg",
+            "doc1_2",
+            1735689600,
+            &tags,
+        );
+        assert_eq!(path.parent().unwrap().to_string_lossy(), "/downloads");
+        assert!(path.to_string_lossy().contains("photo.jpg"));
+    }
+
+    #[test]
+    fn test_build_download_path_default_dir_other() {
+        let tags: Vec<String> = vec![]; // нет #dir_ тега
+        let path = build_download_path(
+            "/downloads",
+            "by_dir_date",
+            "photo",
+            ".jpg",
+            "doc1_2",
+            1735689600,
+            &tags,
+        );
+        let path_str = path.to_string_lossy().to_string();
+        assert!(path_str.contains("Other"), "path: {}", path_str);
+    }
+
+    #[test]
+    fn test_extract_dir_from_tags_sanitizes() {
+        let tags = vec!["#dir_C:/Invalid|Name".to_string()];
+        let dir = extract_dir_from_tags(&tags);
+        assert!(!dir.contains(':'));
+        assert!(!dir.contains('|'));
+        assert_eq!(dir, "CInvalidName");
     }
 }

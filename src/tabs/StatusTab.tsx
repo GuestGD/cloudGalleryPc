@@ -39,7 +39,9 @@ export default function StatusTab() {
     return new Date(ts * 1000).toLocaleString("ru-RU");
   };
 
-  const fetchStatus = async () => {
+  const [loading, setLoading] = useState<boolean>(false);
+
+  const refreshData = async () => {
     try {
       const s = (await invoke("get_status")) as Status;
       setStatus(s);
@@ -50,9 +52,22 @@ export default function StatusTab() {
     }
   };
 
+  const handleSyncNow = async () => {
+    try {
+      setLoading(true);
+      await invoke("sync_now");
+      // Сразу принудительно перечитать статус и последние файлы
+      await refreshData();
+    } catch (err: any) {
+      alert("Ошибка запуска синхронизации: " + String(err));
+    } finally {
+      setLoading(false);
+    }
+  };
+
   useEffect(() => {
     const init = async () => {
-      await fetchStatus();
+      await refreshData();
       const un = await listen<Status>("sync:status", (event) => {
         setStatus(event.payload);
       });
@@ -66,7 +81,7 @@ export default function StatusTab() {
   const stateLabel = (s: string) => {
     switch (s) {
       case "idle": return "Спящий режим";
-      case "syncing": return "Синхронизация истории…";
+      case "syncing": return "Синхронизация истории ВК…";
       case "downloading": return "Скачивание файлов…";
       case "paused": return "На паузе";
       case "error": return "Ошибка";
@@ -87,8 +102,8 @@ export default function StatusTab() {
           )}
         </div>
         <div className="actions">
-          <button className="btn primary" onClick={fetchStatus}>
-            Проверить сейчас
+          <button className="btn primary" onClick={handleSyncNow} disabled={loading}>
+            {loading ? "Проверка…" : "Проверить сейчас"}
           </button>
           <button className="btn" onClick={() => invoke(status.state === "paused" ? "resume_sync" : "pause_sync")}>
             {status.state === "paused" ? "Продолжить" : "Пауза"}

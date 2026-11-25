@@ -89,6 +89,7 @@ pub fn run() {
                 config.download_dir.clone(),
                 config.max_concurrent_downloads,
                 config.redownload_deleted_locally,
+                config.organize_mode.clone(),
             ));
             let scheduler = Arc::new(Scheduler::new(
                 Arc::clone(&db),

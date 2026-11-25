@@ -1,6 +1,7 @@
 use crate::core::organizer::build_download_path;
 use crate::providers::CloudProvider;
 use crate::storage::db::{CloudItemRow, Db};
+use serde_json;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::RwLock;
@@ -16,6 +17,7 @@ pub struct Downloader {
     peer_id: Arc<RwLock<String>>,
     vault_id: String,
     download_dir: Arc<RwLock<String>>,
+    organize_mode: Arc<RwLock<String>>,
     semaphore: Arc<Semaphore>,
     redownload_deleted_locally: Arc<RwLock<bool>>,
     cancel_tx: watch::Sender<bool>,
@@ -31,6 +33,7 @@ impl Downloader {
         download_dir: String,
         max_concurrent: usize,
         redownload_deleted_locally: bool,
+        organize_mode: String,
     ) -> Self {
         Self {
             db,
@@ -39,6 +42,7 @@ impl Downloader {
             peer_id: Arc::new(RwLock::new(peer_id)),
             vault_id,
             download_dir: Arc::new(RwLock::new(download_dir)),
+            organize_mode: Arc::new(RwLock::new(organize_mode)),
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             redownload_deleted_locally: Arc::new(RwLock::new(redownload_deleted_locally)),
             cancel_tx: watch::channel(false).0,
@@ -69,6 +73,12 @@ impl Downloader {
         *f = flag;
     }
 
+    /// Обновить режим организации папок в рантайме.
+    pub fn update_organize_mode(&self, mode: String) {
+        let mut m = self.organize_mode.write().unwrap();
+        *m = mode;
+    }
+
     pub fn cancel_rx(&self) -> watch::Receiver<bool> {
         self.cancel_tx.subscribe()
     }
@@ -82,6 +92,22 @@ impl Downloader {
     }
 
     pub async fn download_queue(&self, items: Vec<CloudItemRow>) {
+        // Убедиться, что папка загрузок существует на диске.
+        let download_dir = self.download_dir.read().unwrap().clone();
+        if !download_dir.is_empty() {
+            if let Err(e) = tokio::fs::create_dir_all(&download_dir).await {
+                eprintln!(
+                    "[Downloader] Failed to create download dir '{}': {}",
+                    download_dir, e
+                );
+            } else {
+                eprintln!(
+                    "[Downloader] Ensured download dir exists: {}",
+                    download_dir
+                );
+            }
+        }
+
         let mut handles = Vec::new();
         for item in items {
             let permit = self.semaphore.clone().acquire_owned().await;
@@ -92,6 +118,7 @@ impl Downloader {
                 peer_id: self.peer_id.clone(),
                 vault_id: self.vault_id.clone(),
                 download_dir: self.download_dir.clone(),
+                organize_mode: Arc::clone(&self.organize_mode),
                 semaphore: Arc::clone(&self.semaphore),
                 redownload_deleted_locally: Arc::clone(&self.redownload_deleted_locally),
                 cancel_tx: self.cancel_tx.clone(),
@@ -152,16 +179,25 @@ impl Downloader {
         };
 
         let download_dir = self.download_dir.read().unwrap().clone();
+        let organize_mode = self.organize_mode.read().unwrap().clone();
+        // Теги из товара (хранятся как JSON-массив строк в tags_json).
+        let tags: Vec<String> = serde_json::from_str(&item.tags_json).unwrap_or_default();
         // Итоговый путь + .part.
         let final_path = build_download_path(
             &download_dir,
-            "flat",
+            &organize_mode,
             &item.title,
             &item.ext,
             &item.item_key,
             item.date,
+            &tags,
         );
         let part_path = format!("{}{}", final_path.display(), PART_SUFFIX);
+
+        eprintln!(
+            "[Downloader] Starting download: {} -> {}",
+            item.title, final_path.display()
+        );
 
         let mut attempts: u32 = 0;
         loop {
@@ -181,6 +217,10 @@ impl Downloader {
                         return Err(format!("rename error: {}", e));
                     }
                     let _ = self.db.mark_downloaded(&item.item_key, final_path.to_str().unwrap_or(""));
+                    eprintln!(
+                        "[Downloader] Finished: {}",
+                        item.title
+                    );
                     return Ok(());
                 }
                 Err(crate::providers::ProviderError::Network(msg))

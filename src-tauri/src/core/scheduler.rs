@@ -108,22 +108,47 @@ impl Scheduler {
         if s.status == "syncing" || s.status == "downloading" {
             return Err("уже выполняется синхронизация".into());
         }
+        // Проверка наличия токена перед обращением к VK API.
+        let token = self.token.read().unwrap().clone();
+        if token.trim().is_empty() {
+            s.status = "idle".into();
+            s.last_error = Some("Токен VK не настроен — укажите в Настройки".into());
+            let _ = self.state_tx.send(s.clone());
+            drop(s);
+            let _ = self.emit_status(app_handle).await;
+            return Err("Токен VK не настроен — укажите в Настройки".into());
+        }
         s.status = "syncing".into();
         s.last_error = None;
         drop(s);
         let _ = self.state_tx.send(self.state.lock().await.clone());
+        let _ = self.emit_status(app_handle).await;
 
         let since = self.db.get_sync_cursor(&self.vault_id).unwrap_or(0);
-        let token = self.token.read().unwrap().clone();
         let peer_id = self.peer_id.read().unwrap().clone();
+        eprintln!(
+            "[Sync] Start sync for peer_id={}, since={}",
+            peer_id, since
+        );
         let items = self.provider.sync_incremental(&token, &peer_id, since).await;
         let items = match items {
-            Ok(v) => v,
+            Ok(v) => {
+                let doc_count = v.iter().filter(|it| !it.title.is_empty()).count();
+                eprintln!(
+                    "[Sync] Fetched batch: {} messages, found {} doc attachments",
+                    v.len(),
+                    doc_count
+                );
+                v
+            }
             Err(e) => {
+                eprintln!("[Sync Error] sync error: {}", e);
                 let mut s = self.state.lock().await;
                 s.status = "error".into();
                 s.last_error = Some(format!("sync error: {}", e));
                 let _ = self.state_tx.send(s.clone());
+                drop(s);
+                let _ = self.emit_status(app_handle).await;
                 return Err(format!("sync error: {}", e));
             }
         };
@@ -149,7 +174,13 @@ impl Scheduler {
             });
         }
         if !inputs.is_empty() {
-            let _ = self.db.upsert_items(&self.vault_id, &inputs);
+            let inserted = self.db.upsert_items(&self.vault_id, &inputs).unwrap_or(0);
+            eprintln!(
+                "[Sync] Upserted items into DB: total new = {}",
+                inserted
+            );
+        } else {
+            eprintln!("[Sync] Upserted items into DB: total new = 0");
         }
 
         {
@@ -164,9 +195,14 @@ impl Scheduler {
             s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
             drop(s);
             let _ = self.state_tx.send(self.state.lock().await.clone());
+            let _ = self.emit_status(app_handle).await;
         }
 
         let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
+        eprintln!(
+            "[Sync] Queueing downloads: {} items",
+            pending.len()
+        );
         if !pending.is_empty() {
             self.downloader.download_queue(pending).await;
         }
@@ -180,11 +216,12 @@ impl Scheduler {
             s.pending_count = stats.pending_count;
             s.deleted_locally_count = stats.deleted_locally_count;
             s.error_count = stats.error_count;
+            s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
             drop(s);
             let _ = self.state_tx.send(self.state.lock().await.clone());
+            let _ = self.emit_status(app_handle).await;
         }
 
-        self.emit_status(app_handle).await;
         Ok(())
     }
 

@@ -127,8 +127,15 @@ export default function SettingsTab() {
             type="password"
             value={token}
             onChange={(e) => setToken(e.target.value)}
-            placeholder="VK_TOKEN (сервисный ключ доступа)"
+            placeholder={
+              s.has_token
+                ? "•••••••• (токен сохранён — оставьте пустым, чтобы не менять)"
+                : "VK_TOKEN (сервисный ключ доступа)"
+            }
           />
+          {s.has_token && (
+            <span className="token-ok">✓ Токен сохранён в системном хранилище Windows</span>
+          )}
         </div>
         <div className="form-row">
           <input
@@ -215,6 +222,31 @@ export default function SettingsTab() {
         </div>
       </div>
 
+      <div className="form-section">
+        <h3>Режим хранения файлов</h3>
+        <div className="form-row">
+          <label>Организация папок:</label>
+          <select
+            className="input"
+            value={s.organize_mode}
+            onChange={(e) =>
+              setS((prev) => ({ ...prev, organize_mode: e.target.value }))
+            }
+          >
+            <option value="flat">Все в одной папке</option>
+            <option value="by_dir_date">
+              По папкам и месяцам (Camera/d2025_12)
+            </option>
+          </select>
+          <p className="hint">
+            «flat» — все файлы в одной папке. «by_dir_date» —
+            <b>&lt;папка_источника&gt;/&lt;dГГГГ_ММ&gt;/&lt;файл&gt;</b>
+            (например, Camera/d2025_12/IMG_1234.jpg). Папка берётся из тега
+            #dir_имя, дата — из тега #dГГГГ_ММ.
+          </p>
+        </div>
+      </div>
+
       <div className="form-actions">
         <button className="btn primary" disabled={saving} onClick={handleSave}>
           {saving ? "Сохранение…" : "Проверить и сохранить"}
@@ -235,9 +267,9 @@ export default function SettingsTab() {
               {preview.is_closed ? "(закрытое)" : "(открытое)"}
             </p>
             <p>Получатель: <b>{preview.peer_label}</b></p>
-            {preview.is_closed && (
+            {!preview.is_closed && (
               <p className="warn">
-                Внимание: сообщество открытое. Убедитесь, что токен имеет доступ к сообщениям.
+                ⚠️ Сообщество открытое: загруженные документы видны в разделе Документы сообщества по ссылке.
               </p>
             )}
             <div className="confirm-actions">
