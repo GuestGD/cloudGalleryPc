@@ -12,6 +12,14 @@ use tokio::sync::{Semaphore, watch};
 
 const PART_SUFFIX: &str = ".part";
 
+/// Результат загрузки одного файла. Отмена не считается ошибкой: элемент
+/// остаётся в БД со статусом pending и будет докачан после «Продолжить».
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum DownloadOutcome {
+    Cancelled,
+    Failed(String),
+}
+
 pub struct Downloader {
     db: Arc<Db>,
     provider: Arc<dyn CloudProvider>,
@@ -107,6 +115,11 @@ impl Downloader {
         self.cancel_tx.subscribe()
     }
 
+    /// Запросить отмену всех текущих загрузок (сигнал во все cancel_rx).
+    pub fn cancel(&self) {
+        let _ = self.cancel_tx.send(true);
+    }
+
     pub fn request_cancel(&self) {
         let _ = self.cancel_tx.send(true);
     }
@@ -138,8 +151,18 @@ impl Downloader {
         }
 
         let mut handles = Vec::new();
+        // Один получатель на весь цикл — проверяем флаг отмены паузой
+        // перед взятием семафора и сразу после (аксесوار может прийти
+        // пока задача ждала освобождения семафора).
+        let queue_cancel_rx = self.cancel_tx.subscribe();
         for item in items {
+            if *queue_cancel_rx.borrow() {
+                break;
+            }
             let permit = self.semaphore.clone().acquire_owned().await;
+            if *queue_cancel_rx.borrow() {
+                break;
+            }
             let dl = Self {
                 db: Arc::clone(&self.db),
                 provider: Arc::clone(&self.provider),
@@ -184,8 +207,17 @@ impl Downloader {
                 let res = dl
                     .download_one(item.clone(), &mut cancel_rx, on_progress_tick)
                     .await;
-                if let Err(ref e) = res {
-                    eprintln!("[Downloader Error] '{}': {}", item.title, e);
+                match &res {
+                    Err(DownloadOutcome::Failed(e)) => {
+                        eprintln!("[Downloader Error] '{}': {}", item.title, e);
+                    }
+                    Err(DownloadOutcome::Cancelled) => {
+                        // Отмена пользователем (пауза) — не ошибка. Элемент
+                        // остаётся в БД со статусом pending и докачается после
+                        // нажатия «Продолжить»; mark_error не вызываем.
+                        eprintln!("[Downloader] '{}': отменено пользователем", item.title);
+                    }
+                    Ok(()) => {}
                 }
                 drop(_guard);
                 // Сообщить планировщику, что файл завершён (успех или ошибка),
@@ -206,7 +238,7 @@ impl Downloader {
         item: CloudItemRow,
         cancel_rx: &mut watch::Receiver<bool>,
         on_progress_tick: Option<Arc<dyn Fn() + Send + Sync>>,
-    ) -> Result<(), String> {
+    ) -> Result<(), DownloadOutcome> {
         // Проверка: уже скачан и файл существует с тем же размером.
         if !item.local_path.is_empty() {
             let p = Path::new(&item.local_path);
@@ -235,7 +267,7 @@ impl Downloader {
             let msg = "peer_id не задан — невозможно обновить URL документа".to_string();
             eprintln!("[Downloader Error] '{}': {}", item.title, msg);
             let _ = self.db.mark_error(&item.item_key, &msg);
-            return Err(msg);
+            return Err(DownloadOutcome::Failed(msg));
         }
         // Если URL уже сохранён при синхронизации — качаем сразу по нему,
         // не обращаясь к VK API.
@@ -255,14 +287,14 @@ impl Downloader {
                         let msg = "не удалось получить URL документа".to_string();
                         eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                         let _ = self.db.mark_error(&item.item_key, &msg);
-                        return Err(msg);
+                        return Err(DownloadOutcome::Failed(msg));
                     }
                 }
                 Err(e) => {
                     let msg = format!("refresh_urls: {}", e);
                     eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                     let _ = self.db.mark_error(&item.item_key, &msg);
-                    return Err(msg);
+                    return Err(DownloadOutcome::Failed(msg));
                 }
             }
         }
@@ -288,7 +320,7 @@ impl Downloader {
         if let Some(parent) = final_path.parent() {
             tokio::fs::create_dir_all(parent)
                 .await
-                .map_err(|e| format!("Не удалось создать папку {:?}: {}", parent, e))?;
+                .map_err(|e| DownloadOutcome::Failed(format!("Не удалось создать папку {:?}: {}", parent, e)))?;
         }
 
         eprintln!(
@@ -301,7 +333,7 @@ impl Downloader {
         loop {
             if *cancel_rx.borrow() {
                 let _ = fs::remove_file(&part_path).await;
-                return Err("отменено пользователем".into());
+                return Err(DownloadOutcome::Cancelled);
             }
 
             // Прогресс-колбэк с троттлингом (~250 мс): обновляет active_items и
@@ -342,7 +374,7 @@ impl Downloader {
 
             let res = self
                 .provider
-                .download_stream(&url, &part_path, Some(progress_cb))
+                .download_stream(&url, &part_path, Some(progress_cb), Some(cancel_rx.clone()))
                 .await;
             match res {
                 Ok(size) => {
@@ -356,7 +388,7 @@ impl Downloader {
                         );
                         eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                         let _ = self.db.mark_error(&item.item_key, &msg);
-                        return Err(msg);
+                        return Err(DownloadOutcome::Failed(msg));
                     }
                     let rename_result = fs::rename(&part_path, &final_path).await;
                     if rename_result.is_err() {
@@ -367,7 +399,7 @@ impl Downloader {
                             let msg = format!("save error: {}", e);
                             eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                             let _ = self.db.mark_error(&item.item_key, &msg);
-                            return Err(msg);
+                            return Err(DownloadOutcome::Failed(msg));
                         }
                         let _ = fs::remove_file(&part_path).await;
                     }
@@ -379,6 +411,12 @@ impl Downloader {
                     return Ok(());
                 }
                 Err(e) => {
+                    // Отмена пользователем (пауза) — не ошибка: .part удаляем,
+                    // элемент в БД остаётся со статусом pending.
+                    if matches!(e, ProviderError::Cancelled) {
+                        let _ = fs::remove_file(&part_path).await;
+                        return Err(DownloadOutcome::Cancelled);
+                    }
                     // Сетевой обрыв — не помечаем ошибкой сразу, пробуем ещё раз.
                     if matches!(e, ProviderError::Network(_)) && network_attempts < 3 {
                         network_attempts += 1;
@@ -423,12 +461,11 @@ impl Downloader {
                     let _ = fs::remove_file(&part_path).await;
                     eprintln!("[Downloader Error] '{}': {}", item.title, msg);
                     let _ = self.db.mark_error(&item.item_key, &msg);
-                    return Err(msg);
+                    return Err(DownloadOutcome::Failed(msg));
                 }
             }
     }
 }
-
 }
 
 /// Guard, гарантирующий удаление записи об активной загрузке при любом выходе
@@ -448,6 +485,7 @@ fn provider_error_message(e: &ProviderError) -> String {
     match e {
         ProviderError::Network(s) | ProviderError::Fatal(s) => s.clone(),
         ProviderError::UrlExpired => "url expired".to_string(),
+        ProviderError::Cancelled => "отменено пользователем".to_string(),
         ProviderError::RateLimited { retry_after_secs } => {
             format!("rate limited, retry after {retry_after_secs} seconds")
         }

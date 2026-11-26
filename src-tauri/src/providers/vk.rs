@@ -518,6 +518,7 @@ impl CloudProvider for VkProvider {
         url: &str,
         dest_part_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+        mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> ProviderResult<u64> {
         let mut download_url = url.to_string();
         if download_url.contains("vk.com/doc") || download_url.contains("vk.ru/doc") {
@@ -534,6 +535,14 @@ impl CloudProvider for VkProvider {
 
         let mut tried_direct_from_html = false;
         loop {
+            // Проверка отмены перед каждой попыткой (включая повторную загрузку
+            // по прямой ссылке, извлечённой из HTML).
+            if let Some(ref rx) = cancel {
+                if *rx.borrow() {
+                    return Err(ProviderError::Cancelled);
+                }
+            }
+
             let resp = self
                 .client
                 .get(&download_url)
@@ -597,7 +606,30 @@ impl CloudProvider for VkProvider {
                 .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?;
             let mut downloaded: u64 = 0;
 
-            while let Some(chunk) = stream.next().await {
+            loop {
+                let chunk = if let Some(ref mut rx) = cancel {
+                    if *rx.borrow() {
+                        return Err(ProviderError::Cancelled);
+                    }
+                    match tokio::select! {
+                        _ = rx.changed() => {
+                            if *rx.borrow() {
+                                return Err(ProviderError::Cancelled);
+                            }
+                            continue;
+                        }
+                        res = stream.next() => res,
+                    } {
+                        Some(res) => res,
+                        None => break,
+                    }
+                } else {
+                    match stream.next().await {
+                        Some(res) => res,
+                        None => break,
+                    }
+                };
+
                 let chunk = chunk.map_err(|e| ProviderError::Network(e.to_string()))?;
                 file.write_all(&chunk)
                     .await

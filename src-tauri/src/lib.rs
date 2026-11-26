@@ -1,5 +1,6 @@
 use crate::core::tray::setup_tray;
 use crate::core::{downloader::Downloader, scheduler::Scheduler};
+use crate::core::events::SyncStatusEvent;
 use crate::providers::vk::VkProvider;
 use crate::storage::{config::AppConfig, db::Db, secrets::Secrets};
 use serde::{Deserialize, Serialize};
@@ -102,7 +103,7 @@ pub fn run() {
             ));
 
             let state = AppState {
-                db,
+                db: Arc::clone(&db),
                 scheduler: Arc::clone(&scheduler),
                 downloader,
                 provider,
@@ -115,6 +116,24 @@ pub fn run() {
             setup_tray(app)?;
 
             let app_handle = app.handle();
+
+            // Начальный tooltip трея по текущим счётчикам из БД — работает,
+            // даже если главное окно стартовало закрытым (в трее).
+            let stats = db.get_stats(VAULT_ID).unwrap_or_default();
+            let init_event = SyncStatusEvent {
+                state: "idle".to_string(),
+                total_items: stats.total_items,
+                downloaded_count: stats.downloaded_count,
+                pending_count: stats.pending_count,
+                deleted_locally_count: stats.deleted_locally_count,
+                error_count: stats.error_count,
+                active_downloads: 0,
+                active_downloads_list: Vec::new(),
+                last_sync_at: 0,
+                last_error: None,
+            };
+            let init_tip = crate::core::tray::format_tray_tooltip(&init_event);
+            crate::core::tray::update_tray_tooltip(&app_handle, &init_tip);
 
             // Удалить осиротевшие .part файлы после внезапного выключения ПК.
             if !config.download_dir.is_empty() {

@@ -1,5 +1,5 @@
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
-use tauri::{Emitter, Manager};
+use tauri::Emitter;
 
 /// Троттлер для событий синхронизации: эмитит не чаще раз в MIN_INTERVAL_MS,
 /// и только если главное окно сейчас открыто/существует.
@@ -40,11 +40,6 @@ impl StatusThrottler {
             Some(last) => now.duration_since(last).as_millis() >= self.min_interval_ms as u128,
         };
         if !ready {
-            return false;
-        }
-        // Проверяем, есть ли открытое главное окно.
-        let has_window = app_handle.get_webview_window("main").is_some();
-        if !has_window {
             return false;
         }
         let _ = app_handle.emit(event, payload);

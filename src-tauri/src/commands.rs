@@ -190,17 +190,13 @@ pub async fn sync_now(app: AppHandle, state: TauriState<'_, AppState>) -> Result
 }
 
 #[tauri::command]
-pub async fn pause_sync(state: TauriState<'_, AppState>) -> Result<(), String> {
-    let is_paused = state.scheduler.is_paused().await;
-    state.scheduler.set_paused(!is_paused).await;
-    Ok(())
+pub async fn pause_sync(app: AppHandle, state: TauriState<'_, AppState>) -> Result<(), String> {
+    state.scheduler.pause_sync(&app).await
 }
 
-
 #[tauri::command]
-pub async fn resume_sync(state: TauriState<'_, AppState>) -> Result<(), String> {
-    state.scheduler.set_paused(false).await;
-    Ok(())
+pub async fn resume_sync(app: AppHandle, state: TauriState<'_, AppState>) -> Result<(), String> {
+    state.scheduler.resume_sync(&app).await
 }
 
 #[tauri::command]

@@ -40,6 +40,8 @@ pub enum ProviderError {
     RateLimited { retry_after_secs: u64 },
     #[error("download url expired")]
     UrlExpired,
+    #[error("скачивание отменено пользователем")]
+    Cancelled,
     #[error("fatal: {0}")]
     Fatal(String),
     #[error("network: {0}")]
@@ -67,10 +69,13 @@ pub trait CloudProvider: Send + Sync {
     async fn refresh_urls(&self, token: &str, peer_id: &str, msg_ids: &[i64]) -> ProviderResult<Vec<(i64, String)>>;
 
     /// Потоковое скачивание файла по URL в .part файл.
+    /// `cancel` — сигнал отмены паузы: если получен `true`, поток должен
+    /// немедленно прерваться с ProviderError::Cancelled.
     async fn download_stream(
         &self,
         url: &str,
         dest_part_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
+        cancel: Option<tokio::sync::watch::Receiver<bool>>,
     ) -> ProviderResult<u64>;
 }
