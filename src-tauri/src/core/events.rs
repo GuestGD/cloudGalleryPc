@@ -11,7 +11,7 @@ pub struct StatusThrottler {
 impl Default for StatusThrottler {
     fn default() -> Self {
         Self {
-            min_interval_ms: 200,
+            min_interval_ms: 250,
             last_emit: None,
         }
     }
@@ -60,6 +60,15 @@ impl StatusThrottler {
     }
 }
 
+/// Информация об одной активной загрузке для отображения прогресса на фронте.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ActiveDownloadInfo {
+    pub item_key: String,
+    pub title: String,
+    pub downloaded_bytes: u64,
+    pub total_bytes: u64,
+}
+
 /// Событие статуса синхронизации, отправляемое на фронт.
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct SyncStatusEvent {
@@ -70,6 +79,7 @@ pub struct SyncStatusEvent {
     pub deleted_locally_count: i64,
     pub error_count: i64,
     pub active_downloads: usize,
+    pub active_downloads_list: Vec<ActiveDownloadInfo>,
     pub last_sync_at: i64,
     pub last_error: Option<String>,
 }

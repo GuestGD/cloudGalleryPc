@@ -2,6 +2,13 @@ import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 
+interface ActiveDownloadInfo {
+  item_key: string;
+  title: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+}
+
 type Status = {
   state: string;
   total_items: number;
@@ -10,6 +17,7 @@ type Status = {
   deleted_locally_count: number;
   error_count: number;
   active_downloads: number;
+  active_downloads_list?: ActiveDownloadInfo[];
   last_sync_at: number;
   last_error: string | null;
 };
@@ -130,11 +138,31 @@ export default function StatusTab() {
         </div>
       )}
 
-      {status.active_downloads > 0 && (
+      {(status.active_downloads_list?.length ?? 0) > 0 && (
         <div className="status-card" style={{ marginTop: 16 }}>
-          <h3>Активные загрузки</h3>
-          <div style={{ color: "var(--muted)", fontSize: "0.9rem" }}>
-            {status.active_downloads} файл(ов) скачивается в данный момент
+          <h3>Активные загрузки ({status.active_downloads_list!.length})</h3>
+          <div className="active-list">
+            {status.active_downloads_list!.map((dl) => {
+              const pct =
+                dl.total_bytes > 0
+                  ? Math.min(100, Math.round((dl.downloaded_bytes / dl.total_bytes) * 100))
+                  : 0;
+              return (
+                <div key={dl.item_key} className="active-item">
+                  <div className="active-item-head">
+                    <span className="active-title">{dl.title}</span>
+                    <span className="active-bytes">
+                      {dl.total_bytes > 0
+                        ? `${fmtSize(dl.downloaded_bytes)} / ${fmtSize(dl.total_bytes)} (${pct}%)`
+                        : fmtSize(dl.downloaded_bytes)}
+                    </span>
+                  </div>
+                  <div className="progress-track">
+                    <div className="progress-fill" style={{ width: `${pct}%` }} />
+                  </div>
+                </div>
+              );
+            })}
           </div>
         </div>
       )}

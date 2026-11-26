@@ -9,17 +9,24 @@ use tauri::{AppHandle, State as TauriState};
 pub async fn get_status(state: TauriState<'_, AppState>) -> Result<serde_json::Value, String> {
     let state_arc = state.scheduler.state();
     let s = state_arc.lock().await;
+    let status = s.status.clone();
+    let last_sync_at = s.last_sync_at;
+    let last_error = s.last_error.clone();
+    let active_downloads_list = s.active_downloads_list.clone();
+    let active_downloads = active_downloads_list.len();
+    drop(s);
     let stats = state.db.get_stats(VAULT_ID).unwrap_or_default();
     Ok(serde_json::json!({
-        "state": s.status,
+        "state": status,
         "total_items": stats.total_items,
         "downloaded_count": stats.downloaded_count,
         "pending_count": stats.pending_count,
         "deleted_locally_count": stats.deleted_locally_count,
         "error_count": stats.error_count,
-        "active_downloads": s.active_downloads,
-        "last_sync_at": s.last_sync_at,
-        "last_error": s.last_error,
+        "active_downloads": active_downloads,
+        "active_downloads_list": active_downloads_list,
+        "last_sync_at": last_sync_at,
+        "last_error": last_error,
     }))
 }
 

@@ -1,11 +1,12 @@
+use crate::core::events::ActiveDownloadInfo;
 use crate::core::organizer::build_download_path;
 use crate::providers::{CloudProvider, ProviderError};
 use crate::storage::db::{CloudItemRow, Db};
 use serde_json;
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
-use std::time::Duration;
-use std::sync::RwLock;
+use std::sync::{Arc, Mutex, RwLock};
+use std::time::{Duration, Instant};
 use tokio::fs;
 use tokio::sync::{Semaphore, watch};
 
@@ -22,6 +23,9 @@ pub struct Downloader {
     semaphore: Arc<Semaphore>,
     redownload_deleted_locally: Arc<RwLock<bool>>,
     cancel_tx: watch::Sender<bool>,
+    /// Текущие активные загрузки: item_key -> информация о прогрессе.
+    /// std::sync::Mutex (не async), не удерживать через .await.
+    active_items: Arc<Mutex<HashMap<String, ActiveDownloadInfo>>>,
 }
 
 impl Downloader {
@@ -47,6 +51,7 @@ impl Downloader {
             semaphore: Arc::new(Semaphore::new(max_concurrent)),
             redownload_deleted_locally: Arc::new(RwLock::new(redownload_deleted_locally)),
             cancel_tx: watch::channel(false).0,
+            active_items: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -84,6 +89,14 @@ impl Downloader {
         *self.redownload_deleted_locally.read().unwrap()
     }
 
+    /// Возвращает список активных загрузок, отсортированный по названию файла.
+    pub fn get_active_downloads(&self) -> Vec<ActiveDownloadInfo> {
+        let map = self.active_items.lock().unwrap();
+        let mut v: Vec<ActiveDownloadInfo> = map.values().cloned().collect();
+        v.sort_by(|a, b| a.title.cmp(&b.title));
+        v
+    }
+
     /// Обновить режим организации папок в рантайме.
     pub fn update_organize_mode(&self, mode: String) {
         let mut m = self.organize_mode.write().unwrap();
@@ -106,6 +119,7 @@ impl Downloader {
         &self,
         items: Vec<CloudItemRow>,
         on_complete: Option<Arc<dyn Fn() + Send + Sync>>,
+        on_progress_tick: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
         // Убедиться, что папка загрузок существует на диске.
         let download_dir = self.download_dir.read().unwrap().clone();
@@ -137,15 +151,43 @@ impl Downloader {
                 semaphore: Arc::clone(&self.semaphore),
                 redownload_deleted_locally: Arc::clone(&self.redownload_deleted_locally),
                 cancel_tx: self.cancel_tx.clone(),
+                active_items: Arc::clone(&self.active_items),
             };
             let mut cancel_rx = self.cancel_tx.subscribe();
             let on_complete = on_complete.clone();
+            let on_progress_tick = on_progress_tick.clone();
+            let active_items = Arc::clone(&self.active_items);
+            let item_key = item.item_key.clone();
+            let item_title = item.title.clone();
+            let item_size = item.size.max(0) as u64;
             handles.push(tokio::spawn(async move {
                 let _permit = permit;
-                let res = dl.download_one(item.clone(), &mut cancel_rx).await;
+                // Зарегистрировать файл как активную загрузку перед стартом.
+                {
+                    let mut map = active_items.lock().unwrap();
+                    map.insert(
+                        item_key.clone(),
+                        ActiveDownloadInfo {
+                            item_key: item_key.clone(),
+                            title: item_title.clone(),
+                            downloaded_bytes: 0,
+                            total_bytes: item_size,
+                        },
+                    );
+                }
+                // Гарантированно удалить запись при любом выходе из задачи
+                // (успех, ошибка, отмена) — до вызова on_complete.
+                let _guard = ActiveGuard {
+                    active_items: Arc::clone(&active_items),
+                    item_key: item_key.clone(),
+                };
+                let res = dl
+                    .download_one(item.clone(), &mut cancel_rx, on_progress_tick)
+                    .await;
                 if let Err(ref e) = res {
                     eprintln!("[Downloader Error] '{}': {}", item.title, e);
                 }
+                drop(_guard);
                 // Сообщить планировщику, что файл завершён (успех или ошибка),
                 // чтобы счётчики в UI обновились в реальном времени.
                 if let Some(cb) = &on_complete {
@@ -163,6 +205,7 @@ impl Downloader {
         &self,
         item: CloudItemRow,
         cancel_rx: &mut watch::Receiver<bool>,
+        on_progress_tick: Option<Arc<dyn Fn() + Send + Sync>>,
     ) -> Result<(), String> {
         // Проверка: уже скачан и файл существует с тем же размером.
         if !item.local_path.is_empty() {
@@ -261,7 +304,46 @@ impl Downloader {
                 return Err("отменено пользователем".into());
             }
 
-            let res = self.provider.download_stream(&url, &part_path, None).await;
+            // Прогресс-колбэк с троттлингом (~250 мс): обновляет active_items и
+            // вызывает on_progress_tick не чаще раза в 250 мс (или при завершении).
+            let on_progress_tick = on_progress_tick.clone();
+            let active_items = Arc::clone(&self.active_items);
+            let item_key = item.item_key.clone();
+            let total_bytes = item.size.max(0) as u64;
+            let last_tick = Arc::new(Mutex::new(Instant::now()));
+            let progress_cb: Box<dyn Fn(u64, u64) + Send + Sync> =
+                Box::new(move |done: u64, total: u64| {
+                    let total = if total == 0 { total_bytes } else { total };
+                    {
+                        let mut map = active_items.lock().unwrap();
+                        if let Some(info) = map.get_mut(&item_key) {
+                            info.downloaded_bytes = done;
+                            info.total_bytes = total;
+                        }
+                    }
+                    let ready = {
+                        let mut last = last_tick.lock().unwrap();
+                        let now = Instant::now();
+                        let elapsed = now.duration_since(*last).as_millis() >= 250;
+                        let finished = total > 0 && done >= total;
+                        if elapsed || finished {
+                            *last = now;
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    if ready {
+                        if let Some(cb) = &on_progress_tick {
+                            cb();
+                        }
+                    }
+                });
+
+            let res = self
+                .provider
+                .download_stream(&url, &part_path, Some(progress_cb))
+                .await;
             match res {
                 Ok(size) => {
                     // Если ожидаемый размер известен (> 0), скачанный файл не должен
@@ -347,6 +429,19 @@ impl Downloader {
     }
 }
 
+}
+
+/// Guard, гарантирующий удаление записи об активной загрузке при любом выходе
+/// из задачи (успех, ошибка, отмена).
+struct ActiveGuard {
+    active_items: Arc<Mutex<HashMap<String, ActiveDownloadInfo>>>,
+    item_key: String,
+}
+
+impl Drop for ActiveGuard {
+    fn drop(&mut self) {
+        let _ = self.active_items.lock().unwrap().remove(&self.item_key);
+    }
 }
 
 fn provider_error_message(e: &ProviderError) -> String {

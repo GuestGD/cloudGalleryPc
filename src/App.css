@@ -367,3 +367,47 @@ select.input { cursor: pointer; }
 .alert.ok { background: #1a4a2a; color: var(--ok); border: 1px solid var(--ok); }
 .alert.err { background: #4a1a1a; color: var(--err); border: 1px solid var(--err); }
 
+/* Активные загрузки — список с прогресс-барами */
+.active-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.active-item {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.active-item-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+.active-title {
+  font-size: 0.9rem;
+  color: var(--text);
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.active-bytes {
+  font-size: 0.85rem;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+  margin-left: auto;
+  white-space: nowrap;
+}
+.progress-track {
+  height: 6px;
+  background: #1e252d;
+  border-radius: 999px;
+  overflow: hidden;
+  width: 100%;
+}
+.progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.2s linear;
+}
+
