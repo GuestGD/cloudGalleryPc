@@ -187,9 +187,32 @@ h3 {
   overflow: hidden;
 }
 
-.recent h3 {
-  margin: 16px 0 8px 4px;
-  padding: 0 16px;
+.recent-tabs {
+  display: flex;
+  gap: 8px;
+  border-bottom: 1px solid var(--border);
+  margin: 0 16px 12px 16px;
+}
+
+.recent-tab {
+  padding: 12px 16px;
+  border: none;
+  border-bottom: 2px solid transparent;
+  background: transparent;
+  color: var(--muted);
+  font-size: 0.95rem;
+  cursor: pointer;
+  transition: color 0.2s, border-color 0.2s, background 0.2s;
+}
+
+.recent-tab:hover {
+  color: var(--text);
+}
+
+.recent-tab.active {
+  color: var(--accent);
+  border-bottom: 2px solid var(--accent);
+  background: #1a202a;
 }
 
 .recent table {

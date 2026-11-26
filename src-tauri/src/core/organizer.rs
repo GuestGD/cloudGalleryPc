@@ -92,24 +92,45 @@ fn extract_dir_from_tags(tags: &[String], title: &str, ext: &str) -> String {
     }
 }
 
-/// Извлечь папку даты из тега #dYYYY_MM (где после #d сразу цифры),
-/// а если такого тега нет — сформировать d{YYYY}_{MM} по Unix-таймстампу.
-fn extract_date_folder(tags: &[String], date_ts: i64) -> String {
+/// Точный расчёт года по Unix-таймстампу (секунды с 1970-01-01 UTC)
+/// алгоритмом Howard Hinnant civil_from_days — с учётом високосных лет,
+/// без грубого деления на 365.
+fn year_from_unix_ts(ts: i64) -> i32 {
+    let z = ts.div_euclid(86_400) + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (y + if m <= 2 { 1 } else { 0 }) as i32
+}
+
+/// Извлечь имя папки года (без ведущего #):
+/// 1. Тег вида #yYYYY (ровно 'y' + 4 цифры, например #y2025 → "y2025").
+/// 2. Иначе — тег #dYYYY_MM, берём из него первые 4 цифры года.
+/// 3. Иначе — точно вычисляем год по date_ts.
+fn extract_year_folder(tags: &[String], date_ts: i64) -> String {
     for tag in tags {
-        // Тег должен начинаться с #d, а следующий символ — цифра (чтобы не совпасть с #dir_).
-        // Возвращаем строку без ведущего #, т.е. "d2025_12".
         if let Some(rest) = tag.strip_prefix('#') {
-            if rest.starts_with('d') && rest.len() > 1 && rest.chars().nth(1).unwrap().is_ascii_digit() {
-                return rest.to_string();
+            if let Some(year_part) = rest.strip_prefix('y') {
+                if year_part.len() == 4 && year_part.chars().all(|c| c.is_ascii_digit()) {
+                    return format!("y{}", year_part);
+                }
             }
         }
     }
-    // Приближённый расчет YYYY_MM без зависимости от chrono.
-    let secs = date_ts as i64;
-    let days = secs / 86400;
-    let year = 1970 + (days / 365) as i32;
-    let month = 1 + ((days % 365) / 30) as u32;
-    format!("d{:04}_{:02}", year, month)
+    for tag in tags {
+        if let Some(rest) = tag.strip_prefix('#') {
+            if let Some(after_d) = rest.strip_prefix('d') {
+                if after_d.len() >= 4 && after_d[..4].chars().all(|c| c.is_ascii_digit()) {
+                    return format!("y{}", &after_d[..4]);
+                }
+            }
+        }
+    }
+    format!("y{:04}", year_from_unix_ts(date_ts))
 }
 
 /// Разрешить коллизию имён: если файл существует, добавить суффикс __{doc_key}
@@ -145,9 +166,9 @@ pub fn resolve_collision(path: &Path, doc_key: &str) -> PathBuf {
 /// Режимы:
 /// - `"flat"` — все файлы прямо в `download_dir` (с суффиксом коллизии при совпадении имён).
 /// - `"by_dir_date"` (и алиас `"by_date_dir"`) —
-///   `<download_dir>/<папка_источника>/<dYYYY_MM>/<файл>`.
+///   `<download_dir>/<папка_источника>/<yГГГГ>/<файл>`.
 ///   Папка источника берётся из первого тега `#dir_<name>` (или `"Other"`),
-///   дата — из тега `#dYYYY_MM` (или формируется по `date_ts`).
+///   год — из тега `#yГГГГ`, иначе из `#dГГГГ_ММ`, иначе вычисляется по `date_ts`.
 /// Привести расширение к каноническому виду: jpeg → jpg (как в мобильном клиенте),
 /// чтобы не дублировать одно и то же расширение под разными именами.
 fn canonical_ext(ext: &str) -> &str {
@@ -191,8 +212,8 @@ pub fn build_download_path(
     let base_dir = match organize_mode {
         "by_dir_date" | "by_date_dir" => {
             let dir_name = extract_dir_from_tags(tags, item_title, item_ext);
-            let date_folder = extract_date_folder(tags, date_ts);
-            PathBuf::from(download_dir).join(dir_name).join(date_folder)
+            let year_folder = extract_year_folder(tags, date_ts);
+            PathBuf::from(download_dir).join(dir_name).join(year_folder)
         }
         _ => PathBuf::from(download_dir), // "flat" и любое неизвестное значение
     };
@@ -274,7 +295,26 @@ mod tests {
         );
         let path_str = path.to_string_lossy().to_string();
         assert!(path_str.contains("Camera"), "path: {}", path_str);
-        assert!(path_str.contains("d2025_12"), "path: {}", path_str);
+        assert!(path_str.contains("y2025"), "path: {}", path_str);
+        assert!(!path_str.contains("d2025_12"), "path: {}", path_str);
+        assert!(path_str.contains("photo.jpg"), "path: {}", path_str);
+    }
+
+    #[test]
+    fn test_build_download_path_by_dir_date_year_tag() {
+        let tags = vec!["#dir_Camera".to_string(), "#y2025".to_string()];
+        let path = build_download_path(
+            "/downloads",
+            "by_dir_date",
+            "photo",
+            ".jpg",
+            "doc1_2",
+            0,
+            &tags,
+        );
+        let path_str = path.to_string_lossy().to_string();
+        assert!(path_str.contains("Camera"), "path: {}", path_str);
+        assert!(path_str.contains("y2025"), "path: {}", path_str);
         assert!(path_str.contains("photo.jpg"), "path: {}", path_str);
     }
 
@@ -292,8 +332,40 @@ mod tests {
         );
         let path_str = path.to_string_lossy().to_string();
         assert!(path_str.contains("Camera"), "path: {}", path_str);
-        assert!(path_str.contains("d2025_12"), "path: {}", path_str);
+        assert!(path_str.contains("y2025"), "path: {}", path_str);
+        assert!(!path_str.contains("d2025_12"), "path: {}", path_str);
         assert!(path_str.contains("photo.jpg"), "path: {}", path_str);
+    }
+
+    #[test]
+    fn test_build_download_path_by_dir_date_ts_fallback() {
+        // 1735689600 = 2025-01-01 00:00:00 UTC — год должен вычислиться точно по таймстампу.
+        let tags: Vec<String> = vec!["#dir_Camera".to_string()];
+        let path = build_download_path(
+            "/downloads",
+            "by_dir_date",
+            "photo",
+            ".jpg",
+            "doc1_2",
+            1735689600,
+            &tags,
+        );
+        let path_str = path.to_string_lossy().to_string();
+        assert!(path_str.contains("y2025"), "path: {}", path_str);
+        assert!(path_str.contains("photo.jpg"), "path: {}", path_str);
+    }
+
+    #[test]
+    fn test_year_from_unix_ts_leap_year() {
+        // 2024-03-01 00:00:00 UTC (високосный год, после 29 февраля).
+        let ts = 1709251200;
+        assert_eq!(year_from_unix_ts(ts), 2024);
+        // 1970-01-01 00:00:00 UTC.
+        assert_eq!(year_from_unix_ts(0), 1970);
+        // 2000-02-29 00:00:00 UTC (високосный год).
+        assert_eq!(year_from_unix_ts(951590400), 2000);
+        // 1969-12-31 00:00:00 UTC (отрицательный таймстамп).
+        assert_eq!(year_from_unix_ts(-86400), 1969);
     }
 
     #[test]

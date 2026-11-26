@@ -362,6 +362,33 @@ impl Db {
         Ok(out)
     }
 
+    pub fn get_error_items(&self, vault_id: &str, limit: usize) -> rusqlite::Result<Vec<RecentItem>> {
+        let conn = open_db(&self.db_path)?;
+        let mut stmt = conn.prepare(
+            "SELECT item_key, title, size, ext, date, sync_status, error_message, local_path
+             FROM cloud_items WHERE vault_id = ?1 AND sync_status = 'error'
+             ORDER BY date DESC, msg_id DESC
+             LIMIT ?2",
+        )?;
+        let rows = stmt.query_map(params![vault_id, limit], |r| {
+            Ok(RecentItem {
+                item_key: r.get(0)?,
+                title: r.get(1)?,
+                size: r.get(2)?,
+                ext: r.get(3)?,
+                date: r.get(4)?,
+                sync_status: r.get(5)?,
+                error_message: r.get(6)?,
+                local_path: r.get::<_, Option<String>>(7)?.unwrap_or_default(),
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
     pub fn save_vault_config(&self, vault_id: &str, config: &AppConfig) -> rusqlite::Result<()> {
         let config_json = serde_json::to_string(config).unwrap_or_default();
         let conn = open_db(&self.db_path)?;

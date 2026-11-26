@@ -31,9 +31,10 @@ impl VkProvider {
             .user_agent(
                 "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
             )
-            .redirect(reqwest::redirect::Policy::limited(10))
             .cookie_store(true)
-            .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::limited(10))
+            .connect_timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .read_timeout(Duration::from_secs(120))
             .build()
             .expect("не удалось создать reqwest client");
         Self { client }
@@ -54,6 +55,7 @@ impl VkProvider {
             let resp = self
                 .client
                 .post(format!("{}{}", API_URL, method))
+                .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
                 .form(&req_params)
                 .send()
                 .await

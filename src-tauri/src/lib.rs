@@ -145,6 +145,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             commands::get_status,
             commands::get_recent_items,
+            commands::get_error_items,
             commands::get_settings,
             commands::preview_vk_connection,
             commands::save_settings,

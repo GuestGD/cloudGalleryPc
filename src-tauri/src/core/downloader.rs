@@ -4,6 +4,7 @@ use crate::storage::db::{CloudItemRow, Db};
 use serde_json;
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 use std::sync::RwLock;
 use tokio::fs;
 use tokio::sync::{Semaphore, watch};
@@ -253,6 +254,7 @@ impl Downloader {
         );
 
         let mut url_refreshed = false;
+        let mut network_attempts: u32 = 0;
         loop {
             if *cancel_rx.borrow() {
                 let _ = fs::remove_file(&part_path).await;
@@ -295,6 +297,18 @@ impl Downloader {
                     return Ok(());
                 }
                 Err(e) => {
+                    // Сетевой обрыв — не помечаем ошибкой сразу, пробуем ещё раз.
+                    if matches!(e, ProviderError::Network(_)) && network_attempts < 3 {
+                        network_attempts += 1;
+                        let _ = fs::remove_file(&part_path).await;
+                        eprintln!(
+                            "[Downloader] Сетевой обрыв для '{}', попытка {}/3, повтор через 2с...",
+                            item.title, network_attempts
+                        );
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                        continue;
+                    }
+
                     let msg = provider_error_message(&e);
                     let lower = msg.to_lowercase();
                     let is_expired = matches!(e, ProviderError::UrlExpired)

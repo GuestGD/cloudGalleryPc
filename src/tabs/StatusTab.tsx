@@ -28,6 +28,8 @@ type RecentItem = {
 export default function StatusTab() {
   const [status, setStatus] = useState<Status | null>(null);
   const [recent, setRecent] = useState<RecentItem[]>([]);
+  const [errorItems, setErrorItems] = useState<RecentItem[]>([]);
+  const [activeListTab, setActiveListTab] = useState<"recent" | "errors">("recent");
 
   const fmtSize = (bytes: number) => {
     if (bytes < 1024) return bytes + " Б";
@@ -43,10 +45,14 @@ export default function StatusTab() {
 
   const refreshData = async () => {
     try {
-      const s = (await invoke("get_status")) as Status;
+      const [s, recentItems, errs] = await Promise.all([
+        invoke("get_status") as Promise<Status>,
+        invoke("get_recent_items", { limit: 50 }) as Promise<RecentItem[]>,
+        invoke("get_error_items", { limit: 200 }) as Promise<RecentItem[]>,
+      ]);
       setStatus(s);
-      const items = (await invoke("get_recent_items", { limit: 50 })) as RecentItem[];
-      setRecent(items);
+      setRecent(recentItems);
+      setErrorItems(errs);
     } catch (e) {
       console.error(e);
     }
@@ -157,7 +163,20 @@ export default function StatusTab() {
       </div>
 
       <div className="recent">
-        <h3>Последние файлы</h3>
+        <div className="recent-tabs">
+          <button
+            className={`recent-tab ${activeListTab === "recent" ? "active" : ""}`}
+            onClick={() => setActiveListTab("recent")}
+          >
+            Последние файлы
+          </button>
+          <button
+            className={`recent-tab ${activeListTab === "errors" ? "active" : ""}`}
+            onClick={() => setActiveListTab("errors")}
+          >
+            Ошибки ({status.error_count})
+          </button>
+        </div>
         <table>
           <thead>
             <tr>
@@ -169,17 +188,43 @@ export default function StatusTab() {
             </tr>
           </thead>
           <tbody>
-            {recent.map((item) => (
-              <tr key={item.item_key}>
-                <td>{item.title}</td>
-                <td>{fmtSize(item.size)}</td>
-                <td>
-                  <span className={`item-status ${item.sync_status}`}>{item.sync_status}</span>
-                </td>
-                <td>{fmtDate(item.date)}</td>
-                {status.error_count > 0 && item.error_message && <td>{item.error_message}</td>}
-              </tr>
-            ))}
+            {(() => {
+              const displayedItems =
+                activeListTab === "recent" ? recent : errorItems;
+              const showErrorCol = status.error_count > 0;
+              const colSpan = showErrorCol ? 5 : 4;
+              if (displayedItems.length === 0) {
+                return (
+                  <tr>
+                    <td
+                      colSpan={colSpan}
+                      style={{
+                        textAlign: "center",
+                        color: "var(--muted)",
+                        padding: 20,
+                      }}
+                    >
+                      {activeListTab === "recent" ? "Нет файлов" : "Ошибок нет"}
+                    </td>
+                  </tr>
+                );
+              }
+              return displayedItems.map((item) => (
+                <tr key={item.item_key}>
+                  <td>{item.title}</td>
+                  <td>{fmtSize(item.size)}</td>
+                  <td>
+                    <span className={`item-status ${item.sync_status}`}>
+                      {item.sync_status}
+                    </span>
+                  </td>
+                  <td>{fmtDate(item.date)}</td>
+                  {showErrorCol && item.error_message && (
+                    <td>{item.error_message}</td>
+                  )}
+                </tr>
+              ));
+            })()}
           </tbody>
         </table>
       </div>

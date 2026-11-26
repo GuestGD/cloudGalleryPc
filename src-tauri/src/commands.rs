@@ -34,6 +34,19 @@ pub async fn get_recent_items(
 }
 
 #[tauri::command]
+pub async fn get_error_items(
+    state: TauriState<'_, AppState>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    let limit = limit.unwrap_or(200);
+    let items = state
+        .db
+        .get_error_items(VAULT_ID, limit)
+        .map_err(|e| e.to_string())?;
+    Ok(serde_json::json!(items))
+}
+
+#[tauri::command]
 pub async fn get_settings(state: TauriState<'_, AppState>) -> Result<SettingsOutput, String> {
     let config = AppConfig::load(&state.app_data_dir);
     let has_token = Secrets::has_token().unwrap_or(false);

@@ -235,14 +235,14 @@ export default function SettingsTab() {
           >
             <option value="flat">Все в одной папке</option>
             <option value="by_dir_date">
-              По папкам и месяцам (Camera/d2025_12)
+              По папкам и годам (Camera/y2025)
             </option>
           </select>
           <p className="hint">
             «flat» — все файлы в одной папке. «by_dir_date» —
-            <b>&lt;папка_источника&gt;/&lt;dГГГГ_ММ&gt;/&lt;файл&gt;</b>
-            (например, Camera/d2025_12/IMG_1234.jpg). Папка берётся из тега
-            #dir_имя, дата — из тега #dГГГГ_ММ.
+            <b>&lt;папка_источника&gt;/&lt;yГГГГ&gt;/&lt;файл&gt;</b>
+            (например, Camera/y2025/IMG_1234.jpg). Папка берётся из тега
+            #dir_имя, год — из тега #yГГГГ, иначе из #dГГГГ_ММ или по дате файла.
           </p>
         </div>
       </div>
