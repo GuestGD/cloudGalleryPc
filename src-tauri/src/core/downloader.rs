@@ -344,7 +344,7 @@ impl Downloader {
         let mut network_attempts: u32 = 0;
         loop {
             if *cancel_rx.borrow() {
-                let _ = fs::remove_file(&part_path).await;
+                // Не удаляем .part при паузе — файл докачается после «Продолжить».
                 return Err(DownloadOutcome::Cancelled);
             }
 
@@ -372,6 +372,15 @@ impl Downloader {
             };
             if let Some(offset) = resume_from {
                 eprintln!("[Downloader] Докачка '{}' с {} байт", item.title, offset);
+                {
+                    let mut map = self.active_items.lock().unwrap();
+                    if let Some(info) = map.get_mut(&item.item_key) {
+                        info.downloaded_bytes = offset;
+                    }
+                }
+                if let Some(cb) = &on_progress_tick {
+                    cb();
+                }
             }
 
             // Прогресс-колбэк с троттлингом (~250 мс): обновляет active_items и
@@ -455,10 +464,9 @@ impl Downloader {
                     return Ok(());
                 }
                 Err(e) => {
-                    // Отмена пользователем (пауза) — не ошибка: .part удаляем,
-                    // элемент в БД остаётся со статусом pending.
+                    // Отмена пользователем (пауза) — не ошибка: .part сохраняем
+                    // для докачки через Range после нажатия «Продолжить».
                     if matches!(e, ProviderError::Cancelled) {
-                        let _ = fs::remove_file(&part_path).await;
                         return Err(DownloadOutcome::Cancelled);
                     }
                     // Сетевой обрыв — не помечаем ошибкой сразу, пробуем ещё раз.
@@ -488,7 +496,8 @@ impl Downloader {
                                 v.into_iter().find(|(id, _)| *id == item.msg_id)
                             {
                                 if fresh_url != url {
-                                    let _ = fs::remove_file(&part_path).await;
+                                    // Не удаляем .part: после долгой паузы URL мог протухнуть,
+                                    // но по свежему URL можно продолжить докачку с того же смещения.
                                     eprintln!(
                                         "[Downloader] Refreshed expired URL for '{}', retrying...",
                                         item.title
@@ -537,13 +546,26 @@ fn provider_error_message(e: &ProviderError) -> String {
     }
 }
 
-/// Очистка осиротевших .part файлов в директории загрузок.
+const MAX_PART_AGE_SECS: u64 = 7 * 24 * 60 * 60;
+
+/// Очистка старых осиротевших .part файлов (старше 7 дней) в директории загрузок.
+/// Свежие .part файлы сохраняются для докачки после паузы или перезапуска приложения.
 pub async fn cleanup_part_files(download_dir: &str) {
     let Ok(mut entries) = fs::read_dir(download_dir).await else { return };
+    let now = std::time::SystemTime::now();
     while let Ok(Some(entry)) = entries.next_entry().await {
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) == Some("part") {
-            let _ = fs::remove_file(&path).await;
+            let is_stale = match fs::metadata(&path).await.and_then(|m| m.modified()) {
+                Ok(modified) => now
+                    .duration_since(modified)
+                    .map(|age| age.as_secs() > MAX_PART_AGE_SECS)
+                    .unwrap_or(false),
+                Err(_) => false,
+            };
+            if is_stale {
+                let _ = fs::remove_file(&path).await;
+            }
         }
     }
 }

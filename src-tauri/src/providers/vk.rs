@@ -555,7 +555,7 @@ impl CloudProvider for VkProvider {
         }
 
         let resume_offset = resume_from.unwrap_or(0);
-        let range_requested = resume_offset > 0;
+        let mut range_requested = resume_offset > 0;
         let mut tried_direct_from_html = false;
         loop {
             // Проверка отмены перед каждой попыткой (включая повторную загрузку
@@ -626,6 +626,15 @@ impl CloudProvider for VkProvider {
                 return Err(ProviderError::UrlExpired);
             }
 
+            if range_requested && status == reqwest::StatusCode::RANGE_NOT_SATISFIABLE {
+                eprintln!(
+                    "[VK] HTTP 416 для Range={} — сбрасываем Range и качаем с нуля",
+                    resume_offset
+                );
+                range_requested = false;
+                continue;
+            }
+
             if !status.is_success() {
                 return Err(ProviderError::Fatal(format!("HTTP {}", status)));
             }
@@ -634,9 +643,14 @@ impl CloudProvider for VkProvider {
             let mut stream = resp.bytes_stream();
 
             // 206 Partial Content — сервер взял Range, дописываем в конец .part.
-            // 200 OK (или 416 Range Not Satisfiable) — сервер проигнорировал Range,
-            // качаем файл заново с 0, обрезав существующий .part.
+            // 200 OK — сервер проигнорировал Range, качаем заново с 0.
             let honoured_range = range_requested && status == 206;
+            if range_requested && !honoured_range {
+                eprintln!(
+                    "[VK] Сервер не поддержал Range (status={}), перезаписываем файл с нуля",
+                    status
+                );
+            }
             let mut downloaded: u64 = if honoured_range { resume_offset } else { 0 };
             let mut file = if honoured_range {
                 OpenOptions::new()
@@ -653,15 +667,18 @@ impl CloudProvider for VkProvider {
                     .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?
             };
 
+            let mut was_cancelled = false;
             loop {
                 let chunk = if let Some(ref mut rx) = cancel {
                     if *rx.borrow() {
-                        return Err(ProviderError::Cancelled);
+                        was_cancelled = true;
+                        break;
                     }
                     match tokio::select! {
                         _ = rx.changed() => {
                             if *rx.borrow() {
-                                return Err(ProviderError::Cancelled);
+                                was_cancelled = true;
+                                break;
                             }
                             continue;
                         }
@@ -688,6 +705,10 @@ impl CloudProvider for VkProvider {
                 }
             }
 
+            if was_cancelled {
+                let _ = file.flush().await;
+                return Err(ProviderError::Cancelled);
+            }
             file.flush().await.map_err(|e| ProviderError::Fatal(format!("flush error: {}", e)))?;
             return Ok(downloaded);
         }
