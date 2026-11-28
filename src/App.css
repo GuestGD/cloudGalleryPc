@@ -12,6 +12,12 @@
   --err: #ff4d4d;
 }
 
+.token-ok {
+  font-size: 0.85rem;
+  color: var(--ok);
+  white-space: nowrap;
+}
+
 * { box-sizing: border-box; margin: 0; padding: 0; }
 
 body {

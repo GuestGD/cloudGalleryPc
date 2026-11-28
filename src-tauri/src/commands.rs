@@ -6,6 +6,7 @@ use crate::storage::config::AppConfig;
 use crate::storage::secrets::Secrets;
 use std::sync::Arc;
 use tauri::{AppHandle, State as TauriState};
+use tauri_plugin_opener::OpenerExt;
 
 #[tauri::command]
 pub async fn get_status(state: TauriState<'_, AppState>) -> Result<serde_json::Value, String> {
@@ -121,7 +122,7 @@ pub async fn save_settings(
     let effective_token: String = match vk_token {
         Some(t) if !t.trim().is_empty() => {
             // Сохраняем новый токен в Windows Credential Manager.
-            Secrets::set_token(t.trim()).map_err(|e| format!("Не удалось сохранить токен в ключniku Windows: {}", e))?;
+            Secrets::set_token(t.trim()).map_err(|e| format!("Не удалось сохранить токен в хранилище ключей Windows: {}", e))?;
             // Обновить токен в AppState, scheduler и downloader (в памяти).
             {
                 let mut st = state.token.lock().await;
@@ -157,8 +158,10 @@ pub async fn save_settings(
     };
     config.save(&state.app_data_dir).map_err(|e| e)?;
 
-    // upsert vault в БД с конфигом.
-    state.db.upsert_vault(VAULT_ID, "vk", "VK Cloud", &serde_json::to_string(&config).unwrap_or_default(), "0")
+    // Обновляем только конфиг vault'а, не сбрасывая sync_cursor.
+    state.db.ensure_vault(VAULT_ID, "vk", "VK Cloud")
+        .map_err(|e| e.to_string())?;
+    state.db.save_vault_config(VAULT_ID, &config)
         .map_err(|e| e.to_string())?;
 
     // Пропагация настроек в scheduler/downloader в рантайме (без перезапуска).
@@ -213,18 +216,20 @@ pub async fn restore_deleted_locally(app: AppHandle, state: TauriState<'_, AppSt
 }
 
 #[tauri::command]
-pub async fn open_download_folder(_app: AppHandle, state: TauriState<'_, AppState>) -> Result<(), String> {
+pub async fn open_download_folder(app: AppHandle, state: TauriState<'_, AppState>) -> Result<(), String> {
     let config = AppConfig::load(&state.app_data_dir);
     if config.download_dir.is_empty() {
         return Err("папка загрузок не задана".into());
     }
     let path = std::path::Path::new(&config.download_dir);
     if !path.exists() {
-        let _ = std::fs::create_dir_all(path);
+        std::fs::create_dir_all(path).map_err(|e| e.to_string())?;
     }
-    std::process::Command::new("explorer")
-        .arg(path)
-        .spawn()
+    if !path.is_dir() {
+        return Err("указанный путь не является папкой".into());
+    }
+    app.opener()
+        .open_path(&config.download_dir, None::<&str>)
         .map_err(|e| e.to_string())?;
     Ok(())
 }

@@ -5,7 +5,7 @@ use crate::storage::db::Db;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use std::sync::RwLock;
-use tokio::sync::{Mutex, watch};
+use tokio::sync::{Mutex, Notify, watch};
 use tokio::time::sleep;
 
 #[derive(Debug, Clone, Default)]
@@ -36,6 +36,8 @@ pub struct Scheduler {
     state_tx: watch::Sender<SchedulerState>,
     throttler: Arc<Mutex<StatusThrottler>>,
     last_tray_tooltip: Arc<std::sync::Mutex<(String, Option<Instant>)>>,
+    sync_run_lock: Arc<Mutex<()>>,
+    schedule_notify: Arc<Notify>,
 }
 
 impl Scheduler {
@@ -63,6 +65,8 @@ impl Scheduler {
             state_tx,
             throttler: Arc::new(Mutex::new(StatusThrottler::new())),
             last_tray_tooltip: Arc::new(std::sync::Mutex::new((String::new(), None))),
+            sync_run_lock: Arc::new(Mutex::new(())),
+            schedule_notify: Arc::new(Notify::new()),
         }
     }
 
@@ -80,10 +84,18 @@ impl Scheduler {
 
     /// Обновить интервал синхронизации в рантайме.
     pub fn update_interval(&self, interval_minutes: u64) {
-        *self.interval_minutes.write().unwrap() = interval_minutes;
+        let prev = {
+            let mut guard = self.interval_minutes.write().unwrap();
+            let old = *guard;
+            *guard = interval_minutes;
+            old
+        };
         if let Ok(mut s) = self.state.try_lock() {
             s.interval_minutes = interval_minutes;
             let _ = self.state_tx.send(s.clone());
+        }
+        if prev != interval_minutes {
+            self.schedule_notify.notify_one();
         }
     }
 
@@ -127,7 +139,6 @@ impl Scheduler {
     /// запускаем полную фоновую синхронизацию (VK API + скачивание pending)
     /// через sync_now, чтобы IPC-команда сразу вернулась Ok(()).
     pub async fn resume_sync(self: Arc<Self>, app_handle: &tauri::AppHandle) -> Result<(), String> {
-        self.downloader.reset_cancel();
         {
             let mut s = self.state.lock().await;
             s.status = "idle".into();
@@ -180,7 +191,7 @@ impl Scheduler {
             downloaded_count: stats.downloaded_count,
             pending_count: stats.pending_count,
             deleted_locally_count: stats.deleted_locally_count,
-            error_count: s.error_count,
+            error_count: stats.error_count,
             active_downloads: active_list.len(),
             active_downloads_list: active_list,
             last_sync_at: s.last_sync_at,
@@ -194,8 +205,15 @@ impl Scheduler {
     }
 
     pub async fn sync_now(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
-        // Сбрасываем флаг отмены ещё перед проверкой статуса, чтобы пауза из
-        // предыдущего запуска не блокировала этот.
+        {
+            let s = self.state.lock().await;
+            if s.status == "syncing" || s.status == "downloading" {
+                return Err("уже выполняется синхронизация".into());
+            }
+        }
+        // Дожидаемся полного выхода предыдущей очереди (например, сразу после паузы),
+        // прежде чем сбрасывать флаг отмены и запускать новую синхронизацию.
+        let _run_guard = self.sync_run_lock.lock().await;
         self.downloader.reset_cancel();
 
         let mut s = self.state.lock().await;
@@ -288,7 +306,7 @@ impl Scheduler {
         };
 
         if let Some(max_msg) = items.iter().map(|i| i.msg_id).max() {
-            let _ = self.db.upsert_vault(&self.vault_id, "vk", "VK", "{}", &max_msg.to_string());
+            let _ = self.db.update_sync_cursor(&self.vault_id, &max_msg.to_string());
         }
 
         let mut inputs = Vec::new();
@@ -589,18 +607,26 @@ impl Scheduler {
         app_handle: tauri::AppHandle,
     ) {
         loop {
-            {
+            let (is_paused, interval) = {
                 let s = scheduler.state.lock().await;
                 let interval = *scheduler.interval_minutes.read().unwrap();
-                if !s.is_paused && interval > 0 {
-                    drop(s);
-                    let _ = scheduler.sync_now(&app_handle).await;
-                } else {
-                    drop(s);
+                (s.is_paused, interval)
+            };
+
+            if !is_paused && interval > 0 {
+                let _ = scheduler.sync_now(&app_handle).await;
+            }
+
+            let interval_after = *scheduler.interval_minutes.read().unwrap();
+            if interval_after == 0 {
+                scheduler.schedule_notify.notified().await;
+            } else {
+                let secs = interval_after * 60;
+                tokio::select! {
+                    _ = sleep(Duration::from_secs(secs)) => {}
+                    _ = scheduler.schedule_notify.notified() => {}
                 }
             }
-            let secs = *scheduler.interval_minutes.read().unwrap() as u64 * 60;
-            sleep(Duration::from_secs(secs.max(1))).await;
         }
     }
 }

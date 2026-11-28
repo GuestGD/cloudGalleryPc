@@ -1,8 +1,9 @@
 [package]
 name = "cloud-gallery-pc"
 version = "0.1.0"
-description = "A Tauri App"
-authors = ["you"]
+description = "Desktop background downloader and archive sync for VK cloud documents"
+authors = ["GuestGD"]
+license = "MIT"
 edition = "2024"
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
@@ -27,7 +28,7 @@ serde_json = "1"
 rusqlite = { version = "0.33", features = ["bundled"] }
 keyring = "2"
 reqwest = { version = "0.12", features = ["json", "stream", "rustls-tls", "cookies"] }
-tokio = { version = "1", features = ["full", "rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util"] }
 futures-util = "0.3"
 thiserror = "1"
 regex = "1"

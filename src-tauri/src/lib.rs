@@ -75,7 +75,7 @@ pub fn run() {
             let db = Arc::new(Db::new(&app_data_dir));
             db.init().expect("db init");
 
-            db.upsert_vault(VAULT_ID, "vk", "VK Cloud", "{}", "0").expect("upsert vault");
+            db.ensure_vault(VAULT_ID, "vk", "VK Cloud").expect("ensure vault");
 
             let config = AppConfig::load(&app_data_dir);
             let token = Secrets::get_token().ok().flatten();

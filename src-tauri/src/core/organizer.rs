@@ -29,8 +29,11 @@ pub fn sanitize_filename(name: &str) -> String {
         _ => (name, ""),
     };
 
-    let base: String = base.chars().filter(|c| !INVALID_CHARS.contains(c)).collect();
-    let base = base.trim().trim_end_matches('.').trim_end_matches(' ');
+    let base: String = base
+        .chars()
+        .filter(|c| !c.is_control() && !INVALID_CHARS.contains(c))
+        .collect();
+    let base = base.trim().trim_end_matches(['.', ' ']);
 
     let base = if base.is_empty() {
         "unnamed".to_string()
@@ -40,11 +43,7 @@ pub fn sanitize_filename(name: &str) -> String {
         base.to_string()
     };
 
-    let truncated = if base.len() > MAX_NAME_LEN {
-        base[..MAX_NAME_LEN].to_string()
-    } else {
-        base
-    };
+    let truncated: String = base.chars().take(MAX_NAME_LEN).collect();
 
     format!("{}{}", truncated, ext)
 }
@@ -56,8 +55,11 @@ pub fn sanitize_folder_name(name: &str) -> String {
     if name.is_empty() {
         return "Other".to_string();
     }
-    let base: String = name.chars().filter(|c| !INVALID_CHARS.contains(c)).collect();
-    let base = base.trim().trim_end_matches('.').trim_end_matches(' ');
+    let base: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !INVALID_CHARS.contains(c))
+        .collect();
+    let base = base.trim().trim_end_matches(['.', ' ']);
     if base.is_empty() {
         "Other".to_string()
     } else if RESERVED_NAMES.contains(&base.to_uppercase().as_str()) {
@@ -458,5 +460,13 @@ mod tests {
     #[test]
     fn test_append_ext_empty_ext_keeps_name() {
         assert_eq!(append_ext_if_needed("photo", ""), "photo");
+    }
+
+    #[test]
+    fn test_sanitize_long_cyrillic_does_not_panic() {
+        let long_name = format!("{}.txt", "а".repeat(150));
+        let out = sanitize_filename(&long_name);
+        assert!(out.ends_with(".txt"));
+        assert!(out.chars().count() <= MAX_NAME_LEN + 4);
     }
 }

@@ -2,7 +2,8 @@ use crate::storage::config::AppConfig;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::Mutex;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 pub const DB_NAME: &str = "cloud_gallery.db";
 
@@ -17,11 +18,11 @@ fn open_db(db_path: &PathBuf) -> rusqlite::Result<Connection> {
     let conn = Connection::open_with_flags(db_path, OpenFlags::default())?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
+    conn.busy_timeout(Duration::from_secs(5))?;
     Ok(conn)
 }
 
-pub fn init(db_path: &PathBuf) -> rusqlite::Result<()> {
-    let conn = open_db(db_path)?;
+pub fn init_conn(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(
         r#"
         CREATE TABLE IF NOT EXISTS vaults (
@@ -98,22 +99,49 @@ pub struct RecentItem {
 }
 
 pub struct Db {
-    db_path: PathBuf,
+    conn: Mutex<Connection>,
 }
 
 impl Db {
     pub fn new(app_data_dir: &PathBuf) -> Self {
+        let db_path = app_data_dir.join(DB_NAME);
+        let conn = open_db(&db_path).expect("failed to open SQLite database");
         Self {
-            db_path: app_data_dir.join(DB_NAME),
+            conn: Mutex::new(conn),
         }
     }
 
     pub fn init(&self) -> rusqlite::Result<()> {
-        init(&self.db_path)
+        let conn = self.conn.lock().unwrap();
+        init_conn(&conn)
     }
 
+    /// Создаёт запись vault при первом запуске, не затирая существующие config_json и sync_cursor.
+    pub fn ensure_vault(&self, vault_id: &str, provider: &str, title: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            r#"
+            INSERT OR IGNORE INTO vaults (id, provider, title, config_json, sync_cursor)
+            VALUES (?1, ?2, ?3, '{}', '0')
+            "#,
+            params![vault_id, provider, title],
+        )?;
+        Ok(())
+    }
+
+    /// Обновляет только курсор синхронизации, не трогая config_json.
+    pub fn update_sync_cursor(&self, vault_id: &str, sync_cursor: &str) -> rusqlite::Result<()> {
+        let conn = self.conn.lock().unwrap();
+        conn.execute(
+            "UPDATE vaults SET sync_cursor = ?1 WHERE id = ?2",
+            params![sync_cursor, vault_id],
+        )?;
+        Ok(())
+    }
+
+    #[allow(dead_code)]
     pub fn upsert_vault(&self, vault_id: &str, provider: &str, title: &str, config_json: &str, sync_cursor: &str) -> rusqlite::Result<()> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             r#"
             INSERT INTO vaults (id, provider, title, config_json, sync_cursor)
@@ -130,17 +158,17 @@ impl Db {
     }
 
     pub fn get_sync_cursor(&self, vault_id: &str) -> rusqlite::Result<i64> {
-        let conn = open_db(&self.db_path)?;
-        let row: Option<i64> = conn.query_row(
+        let conn = self.conn.lock().unwrap();
+        let row: Option<String> = conn.query_row(
             "SELECT sync_cursor FROM vaults WHERE id = ?1",
             params![vault_id],
             |r| r.get(0),
         ).optional()?;
-        Ok(row.unwrap_or(0))
+        Ok(row.and_then(|s| s.parse::<i64>().ok()).unwrap_or(0))
     }
 
     pub fn get_max_msg_id(&self, vault_id: &str) -> rusqlite::Result<Option<i64>> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let row: Option<Option<i64>> = conn.query_row(
             "SELECT MAX(msg_id) FROM cloud_items WHERE vault_id = ?1",
             params![vault_id],
@@ -150,7 +178,7 @@ impl Db {
     }
 
     pub fn upsert_items(&self, vault_id: &str, items: &[CloudItemInput]) -> rusqlite::Result<usize> {
-        let mut conn = open_db(&self.db_path)?;
+        let mut conn = self.conn.lock().unwrap();
         let tx = conn.transaction()?;
         let mut count = 0;
         for item in items {
@@ -188,7 +216,7 @@ impl Db {
     }
 
     pub fn get_pending_items(&self, vault_id: &str) -> rusqlite::Result<Vec<CloudItemRow>> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT item_key, remote_id, msg_id, title, size, ext, date, text, tags_json, url, local_path
              FROM cloud_items WHERE vault_id = ?1 AND sync_status = 'pending'
@@ -217,7 +245,7 @@ impl Db {
     }
 
     pub fn get_downloaded_items(&self, vault_id: &str) -> rusqlite::Result<Vec<CloudItemRow>> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT item_key, remote_id, msg_id, title, size, ext, date, text, tags_json, url, local_path
              FROM cloud_items WHERE vault_id = ?1 AND sync_status = 'downloaded'
@@ -246,7 +274,7 @@ impl Db {
     }
 
     pub fn mark_downloaded(&self, item_key: &str, local_path: &str) -> rusqlite::Result<()> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE cloud_items SET sync_status = 'downloaded', local_path = ?1, downloaded_at = ?2, error_message = '' WHERE item_key = ?3",
             params![local_path, now_ts(), item_key],
@@ -255,7 +283,7 @@ impl Db {
     }
 
     pub fn mark_pending(&self, item_key: &str) -> rusqlite::Result<()> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE cloud_items SET sync_status = 'pending', local_path = '', error_message = '' WHERE item_key = ?1",
             params![item_key],
@@ -264,7 +292,7 @@ impl Db {
     }
 
     pub fn mark_error(&self, item_key: &str, error_message: &str) -> rusqlite::Result<()> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE cloud_items SET sync_status = 'error', error_message = ?1 WHERE item_key = ?2",
             params![error_message, item_key],
@@ -273,7 +301,7 @@ impl Db {
     }
 
     pub fn update_item_url(&self, item_key: &str, url: &str) -> rusqlite::Result<()> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE cloud_items SET url = ?1, url_fetched_at = ?2 WHERE item_key = ?3",
             params![url, now_ts(), item_key],
@@ -282,7 +310,7 @@ impl Db {
     }
 
     pub fn mark_deleted_locally(&self, item_key: &str) -> rusqlite::Result<()> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE cloud_items SET sync_status = 'deleted_locally', local_path = '' WHERE item_key = ?1",
             params![item_key],
@@ -291,7 +319,7 @@ impl Db {
     }
 
     pub fn reset_errors_to_pending(&self, vault_id: &str) -> rusqlite::Result<usize> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let n = conn.execute(
             "UPDATE cloud_items SET sync_status = 'pending', error_message = '' WHERE vault_id = ?1 AND sync_status = 'error'",
             params![vault_id],
@@ -300,7 +328,7 @@ impl Db {
     }
 
     pub fn get_stats(&self, vault_id: &str) -> rusqlite::Result<Stats> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let total: i64 = conn.query_row(
             "SELECT COUNT(*) FROM cloud_items WHERE vault_id = ?1",
             params![vault_id],
@@ -336,7 +364,7 @@ impl Db {
     }
 
     pub fn get_recent_items(&self, vault_id: &str, limit: i64) -> rusqlite::Result<Vec<RecentItem>> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT item_key, title, size, ext, date, sync_status, error_message, local_path
              FROM cloud_items WHERE vault_id = ?1
@@ -363,7 +391,7 @@ impl Db {
     }
 
     pub fn get_error_items(&self, vault_id: &str, limit: usize) -> rusqlite::Result<Vec<RecentItem>> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT item_key, title, size, ext, date, sync_status, error_message, local_path
              FROM cloud_items WHERE vault_id = ?1 AND sync_status = 'error'
@@ -391,7 +419,7 @@ impl Db {
 
     pub fn save_vault_config(&self, vault_id: &str, config: &AppConfig) -> rusqlite::Result<()> {
         let config_json = serde_json::to_string(config).unwrap_or_default();
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         conn.execute(
             "UPDATE vaults SET config_json = ?1 WHERE id = ?2",
             params![config_json, vault_id],
@@ -400,7 +428,7 @@ impl Db {
     }
 
     pub fn reset_deleted_locally_to_pending(&self, vault_id: &str) -> rusqlite::Result<usize> {
-        let conn = open_db(&self.db_path)?;
+        let conn = self.conn.lock().unwrap();
         let n = conn.execute(
             "UPDATE cloud_items SET sync_status = 'pending', local_path = '', error_message = '' WHERE vault_id = ?1 AND sync_status = 'deleted_locally'",
             params![vault_id],
@@ -521,6 +549,18 @@ mod tests {
 
         db.upsert_items(vault, &[sample_item()]).unwrap();
         assert_eq!(db.get_max_msg_id(vault).unwrap(), Some(10));
+    }
+
+    #[test]
+    fn test_sync_cursor_as_string() {
+        let (db, _dir) = temp_db();
+        let vault = "vault_cursor";
+        // ensure_vault создаёт запись с sync_cursor = "0", не затирая существующие поля.
+        db.ensure_vault(vault, "vk", "VK Cloud").unwrap();
+        assert_eq!(db.get_sync_cursor(vault).unwrap(), 0);
+        // update_sync_cursor обновляет только курсор.
+        db.update_sync_cursor(vault, "12345").unwrap();
+        assert_eq!(db.get_sync_cursor(vault).unwrap(), 12345);
     }
 }
 

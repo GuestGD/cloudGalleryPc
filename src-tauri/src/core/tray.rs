@@ -2,7 +2,7 @@ use std::sync::atomic::Ordering;
 use tauri::Manager;
 use tauri::menu::{MenuBuilder, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
-use tauri::WebviewUrl;
+
 use tauri::image::Image;
 
 use crate::AppState;
@@ -24,7 +24,6 @@ pub fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
 
     let menu = MenuBuilder::new(app)
         .items(&[
-            &PredefinedMenuItem::separator(app)?,
             &open_item,
             &sync_item,
             &pause_item,
@@ -50,8 +49,12 @@ pub fn setup_tray(app: &mut tauri::App) -> tauri::Result<()> {
                     } else {
                         let app_handle = app.clone();
                         tauri::async_runtime::spawn(async move {
-                            let _ = tauri::WebviewWindowBuilder::new(&app_handle, "main", WebviewUrl::App("/".into()))
-                                .build();
+                            if let Ok(builder) = tauri::WebviewWindowBuilder::from_config(
+                                &app_handle,
+                                &app_handle.config().app.windows[0],
+                            ) {
+                                let _ = builder.build();
+                            }
                         });
                     }
                 }

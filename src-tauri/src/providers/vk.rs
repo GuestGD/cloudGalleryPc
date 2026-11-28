@@ -145,57 +145,25 @@ impl VkProvider {
 }
 
 impl VkProvider {
-    async fn execute_with_fallback(
-        &self,
-        token: &str,
-        peer_id: &str,
-        code: &str,
-        offset: i64,
-    ) -> ProviderResult<Value> {
-        let result = self
-            .api_call(
-                "execute",
-                &[
-                    ("code".into(), code.to_string()),
-                    ("peer_id".into(), peer_id.to_string()),
-                    ("offset".into(), offset.to_string()),
-                ],
-                token,
-            )
-            .await;
-
-        if result.is_err() {
-            return self
-                .api_call(
-                    "messages.getHistory",
-                    &[
-                        ("peer_id".into(), peer_id.to_string()),
-                        ("count".into(), "200".to_string()),
-                        ("offset".into(), offset.to_string()),
-                    ],
-                    token,
-                )
-                .await
-                .map(|v| {
-                    let items = v.get("response").and_then(|r| r.get("items")).cloned().unwrap_or(Value::Null);
-                    serde_json::json!({"items": items})
-                });
-        }
-        result
-    }
-
-    fn extract_docs_from_message(&self, msg: &Value, peer_id: &str) -> Option<RemoteDocItem> {
-        let msg_id = msg.get("id")?.as_i64()?;
+    fn extract_docs_from_message(&self, msg: &Value, peer_id: &str) -> Vec<RemoteDocItem> {
+        let mut out = Vec::new();
+        let Some(msg_id) = msg.get("id").and_then(|v| v.as_i64()) else {
+            return out;
+        };
         let date = msg.get("date").and_then(|d| d.as_i64()).unwrap_or(0);
         let text = msg.get("text").and_then(|t| t.as_str()).unwrap_or("").to_string();
         let tags = VkProvider::parse_tags(&text);
 
-        let attachments = msg.get("attachments")?.as_array()?;
+        let Some(attachments) = msg.get("attachments").and_then(|v| v.as_array()) else {
+            return out;
+        };
         for att in attachments {
-            if att.get("type")?.as_str()? != "doc" {
+            if att.get("type").and_then(|v| v.as_str()) != Some("doc") {
                 continue;
             }
-            let doc = att.get("doc")?;
+            let Some(doc) = att.get("doc") else {
+                continue;
+            };
             let owner_id = doc.get("owner_id").and_then(|v| v.as_i64()).unwrap_or(0);
             let doc_id = doc.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
             let title = doc
@@ -212,7 +180,7 @@ impl VkProvider {
             let raw_url = doc.get("url").and_then(|v| v.as_str()).unwrap_or("");
             let url = Self::normalize_vk_url(raw_url);
 
-            return Some(RemoteDocItem {
+            out.push(RemoteDocItem {
                 doc_key: format!("vk_default:doc{}_{}", owner_id, doc_id),
                 owner_id,
                 doc_id,
@@ -220,14 +188,14 @@ impl VkProvider {
                 size,
                 ext,
                 date,
-                text,
-                tags,
+                text: text.clone(),
+                tags: tags.clone(),
                 msg_id,
                 url,
                 provider_meta: serde_json::json!({"peer_id": peer_id, "owner_id": owner_id, "doc_id": doc_id}),
             });
         }
-        None
+        out
     }
 }
 
@@ -346,22 +314,20 @@ impl CloudProvider for VkProvider {
             let mut total_fetched: usize = 0;
             let mut total_docs: usize = 0;
             loop {
-                let code = r#"
-                    var items = [];
-                    var offset = $offset;
-                    var count = 10;
-                    while (count > 0) {
-                        var batch = API.messages.getHistory({"peer_id": $peer_id, "count": 200, "offset": offset, "extended": 0});
-                        items = items.concat(batch.items);
-                        offset = offset + batch.items.length;
-                        if (batch.items.length < 200) { count = 0; }
-                        count = count - 1;
-                    }
-                    return { items: items, offset: offset };
-                "#;
-                let result = self.execute_with_fallback(token, peer_id, code, offset).await?;
-                let batch_items = result
-                    .get("items")
+                let resp = self
+                    .api_call(
+                        "messages.getHistory",
+                        &[
+                            ("peer_id".into(), peer_id.to_string()),
+                            ("count".into(), "200".to_string()),
+                            ("offset".into(), offset.to_string()),
+                        ],
+                        token,
+                    )
+                    .await?;
+                let batch_items = resp
+                    .get("response")
+                    .and_then(|r| r.get("items"))
                     .and_then(|v| v.as_array())
                     .cloned()
                     .unwrap_or_default();
@@ -375,10 +341,9 @@ impl CloudProvider for VkProvider {
                 let batch_len = batch_items.len();
                 total_fetched += batch_len;
                 for msg_val in batch_items {
-                    if let Some(item) = self.extract_docs_from_message(&msg_val, peer_id) {
-                        total_docs += 1;
-                        items.push(item);
-                    }
+                    let extracted = self.extract_docs_from_message(&msg_val, peer_id);
+                    total_docs += extracted.len();
+                    items.extend(extracted);
                 }
                 eprintln!(
                     "[Sync] Fetched batch: {} messages, found {} doc attachments so far",
@@ -443,10 +408,9 @@ impl CloudProvider for VkProvider {
                         stop = true;
                         break;
                     }
-                    if let Some(item) = self.extract_docs_from_message(&msg_val, peer_id) {
-                        total_docs += 1;
-                        items.push(item);
-                    }
+                    let extracted = self.extract_docs_from_message(&msg_val, peer_id);
+                    total_docs += extracted.len();
+                    items.extend(extracted);
                 }
 
                 eprintln!(
@@ -477,9 +441,27 @@ impl CloudProvider for VkProvider {
         let mut out: Vec<(i64, String)> = Vec::new();
         for chunk in msg_ids.chunks(REFRESH_BATCH_SIZE) {
             let ids_joined = chunk.iter().map(|i| i.to_string()).collect::<Vec<_>>().join(",");
-            // Для сообществ в ВК передаём и cmids, и message_ids, а также peer_id
-            let resp = self
+            let by_id = self
                 .api_call(
+                    "messages.getById",
+                    &[("message_ids".into(), ids_joined.clone())],
+                    token,
+                )
+                .await;
+
+            let by_id_has_items = by_id
+                .as_ref()
+                .ok()
+                .and_then(|r| r.get("response"))
+                .and_then(|r| r.get("items"))
+                .and_then(|v| v.as_array())
+                .map(|arr| !arr.is_empty())
+                .unwrap_or(false);
+
+            let resp = if by_id_has_items {
+                by_id.unwrap()
+            } else {
+                self.api_call(
                     "messages.getByConversationMessageId",
                     &[
                         ("conversation_message_ids".into(), ids_joined.clone()),
@@ -487,25 +469,14 @@ impl CloudProvider for VkProvider {
                     ],
                     token,
                 )
-                .await;
-
-            let resp = match resp {
-                Ok(r) => r,
-                Err(_) => {
-                    // Fallback на messages.getById с cmids
-                    self.api_call(
-                        "messages.getById",
-                        &[
-                            ("cmids".into(), ids_joined.clone()),
-                            ("peer_id".into(), peer_id.to_string()),
-                        ],
-                        token,
-                    )
-                    .await?
-                }
+                .await?
             };
 
-            if let Some(items) = resp.get("items").and_then(|v| v.as_array()) {
+            if let Some(items) = resp
+                .get("response")
+                .and_then(|r| r.get("items"))
+                .and_then(|v| v.as_array())
+            {
                 for msg in items {
                     let msg_id = msg.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                     let cmid = msg.get("conversation_message_id").and_then(|v| v.as_i64()).unwrap_or(0);
@@ -614,10 +585,7 @@ impl CloudProvider for VkProvider {
 
                 // Пробуем вытащить прямую CDN-ссылку из HTML и скачать по ней 1 раз.
                 if let Some(direct_url) = extract_direct_cdn_url(&html) {
-                    eprintln!(
-                        "[VK] Прямая ссылка найдена в HTML, повторная загрузка: {}",
-                        direct_url
-                    );
+                    eprintln!("[VK] Прямая ссылка найдена в HTML, повторная загрузка");
                     download_url = direct_url;
                     tried_direct_from_html = true;
                     continue;
@@ -803,7 +771,9 @@ mod tests {
                 }
             ]
         });
-        let item = provider.extract_docs_from_message(&msg, "peer1").unwrap();
+        let items = provider.extract_docs_from_message(&msg, "peer1");
+        assert_eq!(items.len(), 1);
+        let item = &items[0];
         assert_eq!(item.doc_key, "vk_default:doc1_2");
         assert_eq!(item.msg_id, 123);
         assert_eq!(item.tags, vec!["#doc"]);

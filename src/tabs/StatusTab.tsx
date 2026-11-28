@@ -96,16 +96,25 @@ export default function StatusTab() {
   };
 
   useEffect(() => {
-    const init = async () => {
-      await refreshData();
-      const un = await listen<Status>("sync:status", (event) => {
-        setStatus(event.payload);
-      });
-      return () => {
+    let active = true;
+    let unlisten: (() => void) | undefined;
+
+    refreshData();
+    listen<Status>("sync:status", (event) => {
+      if (!active) return;
+      setStatus(event.payload);
+    }).then((un) => {
+      if (active) {
+        unlisten = un;
+      } else {
         un();
-      };
+      }
+    });
+
+    return () => {
+      active = false;
+      unlisten?.();
     };
-    init();
   }, []);
 
   const stateLabel = (s: string) => {
@@ -138,7 +147,17 @@ export default function StatusTab() {
           <button className="btn" onClick={handleTogglePause}>
             {status.state === "paused" ? "Продолжить" : "Пауза"}
           </button>
-          <button className="btn" onClick={() => invoke("retry_failed")}>
+          <button
+            className="btn"
+            onClick={async () => {
+              try {
+                await invoke("retry_failed");
+                await refreshData();
+              } catch (e) {
+                console.warn("Retry failed error:", e);
+              }
+            }}
+          >
             Повторить ошибки
           </button>
           <button className="btn" onClick={() => invoke("open_download_folder")}>
@@ -263,9 +282,7 @@ export default function StatusTab() {
                     </span>
                   </td>
                   <td>{fmtDate(item.date)}</td>
-                  {showErrorCol && item.error_message && (
-                    <td>{item.error_message}</td>
-                  )}
+                  {showErrorCol && <td>{item.error_message || "—"}</td>}
                 </tr>
               ));
             })()}

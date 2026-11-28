@@ -252,7 +252,7 @@ export default function SettingsTab() {
           {saving ? "Сохранение…" : "Проверить и сохранить"}
         </button>
         {s.group_id && s.peer_id && (
-          <button className="btn" onClick={() => invoke("save_settings", { input: s, vkToken: null })}>
+          <button className="btn" disabled={saving} onClick={doSave}>
             Сохранить без проверки VK
           </button>
         )}
@@ -285,7 +285,7 @@ export default function SettingsTab() {
       )}
 
       {message && (
-        <div className={`alert alert-${message.kind}`}>{message.text}</div>
+        <div className={`alert ${message.kind}`}>{message.text}</div>
       )}
     </div>
   );
