@@ -107,123 +107,47 @@ impl Scheduler {
     }
 
     /// Поставить на паузу: статус «paused», мгновенная остановка всех
-    /// активных HTTP-потоков через downloader.cancel(), затем эмит статуса в UI.
+    /// активных HTTP-потоков через downloader.cancel(), очистка списка
+    /// активных загрузок (чтобы полоски прогресса не висели), затем эмит
+    /// статуса в UI.
     pub async fn pause_sync(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
         let mut s = self.state.lock().await;
         s.is_paused = true;
         s.status = "paused".into();
+        s.active_downloads_list.clear();
+        s.active_downloads = 0;
         let _ = self.state_tx.send(s.clone());
         drop(s);
         self.downloader.cancel();
-        let _ = self.emit_status(app_handle).await;
+        self.emit_status_forced(app_handle).await;
         Ok(())
     }
 
-    /// Снять с паузы: сбрасываем флаг отмены и, если в БД остались pending-файлы,
-    /// немедленно продолжаем их скачивание в фоне (не блокируя команду).
-    pub async fn resume_sync(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
-        let mut s = self.state.lock().await;
-        if s.status == "syncing" || s.status == "downloading" {
-            drop(s);
-            return Ok(()); // уже идёт синхронизация/скачивание
-        }
-        s.is_paused = false;
-        drop(s);
+    /// Снять с паузы: сбрасываем флаг отмены, переводим статус в «idle» и
+    /// запускаем полную фоновую синхронизацию (VK API + скачивание pending)
+    /// через sync_now, чтобы IPC-команда сразу вернулась Ok(()).
+    pub async fn resume_sync(self: Arc<Self>, app_handle: &tauri::AppHandle) -> Result<(), String> {
         self.downloader.reset_cancel();
-
-        let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
-        if pending.is_empty() {
-            self.set_idle_if_not_paused(app_handle).await;
-            return Ok(());
-        }
-
-        let active_list = self.downloader.get_active_downloads();
-        let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
         {
             let mut s = self.state.lock().await;
-            s.status = "downloading".into();
-            s.active_downloads = active_list.len();
-            s.active_downloads_list = active_list;
-            s.total_items = stats.total_items;
-            s.downloaded_count = stats.downloaded_count;
-            s.pending_count = stats.pending_count;
-            s.deleted_locally_count = stats.deleted_locally_count;
-            s.error_count = stats.error_count;
-            s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
+            s.status = "idle".into();
+            s.last_error = None;
+            s.is_paused = false;
             let _ = self.state_tx.send(s.clone());
         }
-        let _ = self.emit_status(app_handle).await;
 
-        // Фоновое продолжение скачивания оставшихся pending-файлов.
-        let db = Arc::clone(&self.db);
-        let downloader = Arc::clone(&self.downloader);
-        let state = Arc::clone(&self.state);
-        let state_tx = self.state_tx.clone();
-        let vault_id = self.vault_id.clone();
-        let throttler = Arc::clone(&self.throttler);
-        let last_tray_tooltip = Arc::clone(&self.last_tray_tooltip);
+        let self_arc = Arc::clone(&self);
         let app = app_handle.clone();
-        let items = pending;
         tauri::async_runtime::spawn(async move {
-            downloader
-                .download_queue(
-                    items,
-                    Some(Self::progress_tick_callback_inner(
-                        app.clone(),
-                        Arc::clone(&state),
-                        state_tx.clone(),
-                        Arc::clone(&db),
-                        vault_id.clone(),
-                        Arc::clone(&throttler),
-                        Arc::clone(&downloader),
-                        Arc::clone(&last_tray_tooltip),
-                    )),
-                    Some(Self::progress_tick_callback_inner(
-                        app.clone(),
-                        Arc::clone(&state),
-                        state_tx.clone(),
-                        Arc::clone(&db),
-                        vault_id.clone(),
-                        Arc::clone(&throttler),
-                        Arc::clone(&downloader),
-                        Arc::clone(&last_tray_tooltip),
-                    )),
-                )
-                .await;
-
-            // Очередь закончилась — переводим в «idle», если с тех пор
-            // снова не поставили на паузу.
-            let mut st = state.lock().await;
-            if st.status != "paused" && !st.is_paused {
-                st.status = "idle".into();
-                st.active_downloads = 0;
-                st.active_downloads_list.clear();
-            }
-            let final_state = st.clone();
-            drop(st);
-            let _ = state_tx.send(final_state.clone());
-            let stats = db.get_stats(&vault_id).unwrap_or_default();
-            let s = state.lock().await.clone();
-            let event = SyncStatusEvent {
-                state: s.status,
-                total_items: stats.total_items,
-                downloaded_count: stats.downloaded_count,
-                pending_count: stats.pending_count,
-                deleted_locally_count: stats.deleted_locally_count,
-                error_count: stats.error_count,
-                active_downloads: 0,
-                active_downloads_list: Vec::new(),
-                last_sync_at: s.last_sync_at,
-                last_error: s.last_error,
-            };
-            let mut t = throttler.lock().await;
-            let _ = t.emit_if_ready(&app, "sync:status", event);
+            let _ = self_arc.sync_now(&app).await;
         });
 
         Ok(())
     }
 
     /// Установить статус «idle» и разослать его в UI, только если не на паузе.
+    /// Финальный переход статуса всегда отправляется без троттлинга, чтобы
+    /// фронтенд гарантированно получил «idle» после завершения скачивания.
     async fn set_idle_if_not_paused(&self, app_handle: &tauri::AppHandle) {
         let active_list = self.downloader.get_active_downloads();
         let mut s = self.state.lock().await;
@@ -241,10 +165,39 @@ impl Scheduler {
         s.last_sync_at = crate::core::events::StatusThrottler::now_ts();
         drop(s);
         let _ = self.state_tx.send(self.state.lock().await.clone());
-        let _ = self.emit_status(app_handle).await;
+        self.emit_status_forced(app_handle).await;
+    }
+
+    /// Как emit_status, но без троттлинга — для гарантированной доставки
+    /// финального состояния (idle / paused / error) на frontend.
+    async fn emit_status_forced(&self, app_handle: &tauri::AppHandle) {
+        let stats = self.db.get_stats(&self.vault_id).unwrap_or_default();
+        let s = self.state.lock().await.clone();
+        let active_list = self.downloader.get_active_downloads();
+        let event = SyncStatusEvent {
+            state: s.status,
+            total_items: stats.total_items,
+            downloaded_count: stats.downloaded_count,
+            pending_count: stats.pending_count,
+            deleted_locally_count: stats.deleted_locally_count,
+            error_count: s.error_count,
+            active_downloads: active_list.len(),
+            active_downloads_list: active_list,
+            last_sync_at: s.last_sync_at,
+            last_error: s.last_error,
+        };
+        let tip = crate::core::tray::format_tray_tooltip(&event);
+        let state = event.state.clone();
+        let mut throttler = self.throttler.lock().await;
+        let _ = throttler.force_emit(app_handle, "sync:status", event);
+        Self::update_tray_tooltip_throttled(app_handle, &tip, &state, &self.last_tray_tooltip);
     }
 
     pub async fn sync_now(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
+        // Сбрасываем флаг отмены ещё перед проверкой статуса, чтобы пауза из
+        // предыдущего запуска не блокировала этот.
+        self.downloader.reset_cancel();
+
         let mut s = self.state.lock().await;
         if s.status == "syncing" || s.status == "downloading" {
             return Err("уже выполняется синхронизация".into());
@@ -261,6 +214,10 @@ impl Scheduler {
         }
         s.status = "syncing".into();
         s.last_error = None;
+        // Ручной запуск синхронизации («Проверить сейчас» / «Продолжить»)
+        // снимает паузу, чтобы оставшиеся pending-файлы докачались и фоновый
+        // run_loop мог возобновить автосинхронизацию.
+        s.is_paused = false;
         drop(s);
         let _ = self.state_tx.send(self.state.lock().await.clone());
         let _ = self.emit_status(app_handle).await;
@@ -325,7 +282,7 @@ impl Scheduler {
                 s.last_error = Some(format!("sync error: {}", e));
                 let _ = self.state_tx.send(s.clone());
                 drop(s);
-                let _ = self.emit_status(app_handle).await;
+                self.emit_status_forced(app_handle).await;
                 return Err(format!("sync error: {}", e));
             }
         };
@@ -377,6 +334,20 @@ impl Scheduler {
             pending.len()
         );
 
+        // Пауза могла быть нажата, пока шла синхронизация истории ВК (этот
+        // этап не прерывается мгновенно). В таком случае не запускаем
+        // скачивание: файлы остаются в pending до «Продолжить» / «Проверить
+        // сейчас», иначе пауза терялась бы при старте очереди.
+        if self.is_paused().await {
+            eprintln!("[Sync] Пауза во время синхронизации — скачивание не запускаем");
+            self.set_idle_if_not_paused(app_handle).await;
+            return Ok(());
+        }
+
+        // Сбрасываем флаг отмены перед стартом очереди, чтобы пауза из
+        // предыдущего запуска не блокировала этот.
+        self.downloader.reset_cancel();
+
         {
             let active_list = self.downloader.get_active_downloads();
             let mut s = self.state.lock().await;
@@ -394,10 +365,6 @@ impl Scheduler {
             let _ = self.state_tx.send(self.state.lock().await.clone());
             let _ = self.emit_status(app_handle).await;
         }
-
-        // Сбрасываем флаг отмены перед стартом очереди, чтобы пауза из
-        // предыдущего запуска не блокировала этот.
-        self.downloader.reset_cancel();
 
         if !pending.is_empty() {
             self.downloader.download_queue(
@@ -418,6 +385,8 @@ impl Scheduler {
     pub async fn retry_failed(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
         let n = self.db.reset_errors_to_pending(&self.vault_id).unwrap_or(0);
         if n > 0 {
+            // Ручной повтор ошибок — снимаем флаг отмены от прошлой паузы.
+            self.downloader.reset_cancel();
             let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
             {
                 let active_list = self.downloader.get_active_downloads();
@@ -445,6 +414,8 @@ impl Scheduler {
     pub async fn restore_deleted_locally(&self, app_handle: &tauri::AppHandle) -> Result<(), String> {
         let n = self.db.reset_deleted_locally_to_pending(&self.vault_id).unwrap_or(0);
         if n > 0 {
+            // Ручное восстановление — снимаем флаг отмены от прошлой паузы.
+            self.downloader.reset_cancel();
             let pending = self.db.get_pending_items(&self.vault_id).unwrap_or_default();
             {
                 let active_list = self.downloader.get_active_downloads();

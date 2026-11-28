@@ -28,6 +28,7 @@ impl StatusThrottler {
     }
 
     /// Попробовать эмитит событие. Возвращает true, если событие было отправлено.
+    /// Соблюдает троттлинг min_interval_ms.
     pub fn emit_if_ready<E: Clone + serde::Serialize + std::fmt::Debug>(
         &mut self,
         app_handle: &tauri::AppHandle,
@@ -42,6 +43,21 @@ impl StatusThrottler {
         if !ready {
             return false;
         }
+        let _ = app_handle.emit(event, payload);
+        self.last_emit = Some(now);
+        true
+    }
+
+    /// Принудительно отправить событие, игнорируя троттлинг.
+    /// Использовать для финальных переходов статуса (idle / paused / error),
+    /// чтобы фронтенд гарантированно получил конечное состояние.
+    pub fn force_emit<E: Clone + serde::Serialize + std::fmt::Debug>(
+        &mut self,
+        app_handle: &tauri::AppHandle,
+        event: &str,
+        payload: E,
+    ) -> bool {
+        let now = Instant::now();
         let _ = app_handle.emit(event, payload);
         self.last_emit = Some(now);
         true

@@ -6,8 +6,10 @@ use futures_util::stream::StreamExt;
 use regex::Regex;
 use serde_json::Value;
 use std::time::Duration;
-use tokio::fs::File;
+use tokio::fs::{File, OpenOptions};
 use tokio::io::AsyncWriteExt;
+
+use reqwest::header::{HeaderValue, RANGE};
 
 const API_URL: &str = "https://api.vk.com/method/";
 const API_VERSION: &str = "5.131";
@@ -50,19 +52,37 @@ impl VkProvider {
         req_params.push(("access_token".into(), access_token.to_string()));
         req_params.push(("v".into(), API_VERSION.to_string()));
 
+        let url = format!("{}{}", API_URL, method);
         let mut backoff_ms: u64 = 500;
-        for _attempt in 1..=5 {
+        for attempt in 1..=3 {
             let resp = self
                 .client
-                .post(format!("{}{}", API_URL, method))
+                .post(&url)
                 .timeout(Duration::from_secs(REQUEST_TIMEOUT_SECS))
                 .form(&req_params)
                 .send()
-                .await
-                .map_err(|e| ProviderError::Network(e.to_string()))?;
+                .await;
+
+            let resp = match resp {
+                Ok(r) => r,
+                // Сетевые ошибки (DNS, таймаут, сброс сокета) — повторяем запрос с бэкоффом и джиттером.
+                Err(e) if attempt < 3 => {
+                    let sleep_ms = 1000 * attempt as u64 + network_jitter_ms();
+                    eprintln!(
+                        "[VK Network Retry] Попытка {}/3 для {}: {}. Пауза {} мс...",
+                        attempt, method, e, sleep_ms
+                    );
+                    tokio::time::sleep(Duration::from_millis(sleep_ms)).await;
+                    continue;
+                }
+                Err(e) => return Err(ProviderError::Network(e.to_string())),
+            };
 
             let status = resp.status();
-            let body: Value = resp.json().await.map_err(|e| ProviderError::Network(e.to_string()))?;
+            let body: Value = match resp.json().await {
+                Ok(b) => b,
+                Err(e) => return Err(ProviderError::Network(e.to_string())),
+            };
 
             if status.is_success() {
                 if let Some(err) = body.get("error") {
@@ -519,6 +539,7 @@ impl CloudProvider for VkProvider {
         dest_part_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
         mut cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        resume_from: Option<u64>,
     ) -> ProviderResult<u64> {
         let mut download_url = url.to_string();
         if download_url.contains("vk.com/doc") || download_url.contains("vk.ru/doc") {
@@ -533,6 +554,8 @@ impl CloudProvider for VkProvider {
             }
         }
 
+        let resume_offset = resume_from.unwrap_or(0);
+        let range_requested = resume_offset > 0;
         let mut tried_direct_from_html = false;
         loop {
             // Проверка отмены перед каждой попыткой (включая повторную загрузку
@@ -543,10 +566,18 @@ impl CloudProvider for VkProvider {
                 }
             }
 
-            let resp = self
+            let mut request = self
                 .client
                 .get(&download_url)
-                .header(reqwest::header::ACCEPT, "*/*")
+                .header(reqwest::header::ACCEPT, "*/*");
+            // Докачка: просим сервер отдать только хвост файла начиная с offset.
+            if range_requested {
+                let range_value = HeaderValue::from_str(&format!("bytes={}-", resume_offset))
+                    .map_err(|e| ProviderError::Fatal(format!("invalid Range header: {}", e)))?;
+                request = request.header(RANGE, range_value);
+            }
+
+            let resp = request
                 .send()
                 .await
                 .map_err(|e| ProviderError::Network(e.to_string()))?;
@@ -601,10 +632,26 @@ impl CloudProvider for VkProvider {
 
             let total_size = resp.content_length().unwrap_or(0);
             let mut stream = resp.bytes_stream();
-            let mut file = File::create(dest_part_path)
-                .await
-                .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?;
-            let mut downloaded: u64 = 0;
+
+            // 206 Partial Content — сервер взял Range, дописываем в конец .part.
+            // 200 OK (или 416 Range Not Satisfiable) — сервер проигнорировал Range,
+            // качаем файл заново с 0, обрезав существующий .part.
+            let honoured_range = range_requested && status == 206;
+            let mut downloaded: u64 = if honoured_range { resume_offset } else { 0 };
+            let mut file = if honoured_range {
+                OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(dest_part_path)
+                    .await
+                    .map_err(|e| {
+                        ProviderError::Fatal(format!("cannot open part file for append: {}", e))
+                    })?
+            } else {
+                File::create(dest_part_path)
+                    .await
+                    .map_err(|e| ProviderError::Fatal(format!("cannot create part file: {}", e)))?
+            };
 
             loop {
                 let chunk = if let Some(ref mut rx) = cancel {
@@ -636,7 +683,8 @@ impl CloudProvider for VkProvider {
                     .map_err(|e| ProviderError::Fatal(format!("write error: {}", e)))?;
                 downloaded += chunk.len() as u64;
                 if let Some(cb) = &on_progress {
-                    cb(downloaded, total_size);
+                    // При докачке общий прогресс = offset + уже полученные чанки.
+                    cb(downloaded, if honoured_range { 0 } else { total_size });
                 }
             }
 
@@ -644,6 +692,15 @@ impl CloudProvider for VkProvider {
             return Ok(downloaded);
         }
     }
+}
+
+/// Случайная добавка 0..499 мс к паузе между повторами при сетевой ошибке,
+/// чтобы повторные запросы не шли строго синхронно.
+fn network_jitter_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() % 500)
+        .unwrap_or(0) as u64
 }
 
 /// Извлечь содержимое тега <title> из HTML для диагностики.

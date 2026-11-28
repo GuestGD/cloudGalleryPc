@@ -73,9 +73,25 @@ export default function StatusTab() {
       // Сразу принудительно перечитать статус и последние файлы
       await refreshData();
     } catch (err: any) {
-      alert("Ошибка запуска синхронизации: " + String(err));
+      console.warn("Синхронизация завершилась с ошибкой:", err);
+      // Обновляем данные, чтобы красная плашка со статусом показала причину
+      await refreshData();
     } finally {
       setLoading(false);
+    }
+  };
+
+  const handleTogglePause = async () => {
+    if (!status) return;
+    try {
+      if (status.state === "paused") {
+        await invoke("resume_sync");
+      } else {
+        await invoke("pause_sync");
+      }
+      await refreshData();
+    } catch (e) {
+      console.warn("Toggle pause error:", e);
     }
   };
 
@@ -119,7 +135,7 @@ export default function StatusTab() {
           <button className="btn primary" onClick={handleSyncNow} disabled={loading}>
             {loading ? "Проверка…" : "Проверить сейчас"}
           </button>
-          <button className="btn" onClick={() => invoke(status.state === "paused" ? "resume_sync" : "pause_sync")}>
+          <button className="btn" onClick={handleTogglePause}>
             {status.state === "paused" ? "Продолжить" : "Пауза"}
           </button>
           <button className="btn" onClick={() => invoke("retry_failed")}>

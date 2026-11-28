@@ -1,8 +1,10 @@
 use crate::{AppState, SettingsInput, SettingsOutput, PreviewResult, VAULT_ID};
+use crate::core::scheduler::Scheduler;
 use crate::providers::vk::VkProvider;
 use crate::providers::CloudProvider;
 use crate::storage::config::AppConfig;
 use crate::storage::secrets::Secrets;
+use std::sync::Arc;
 use tauri::{AppHandle, State as TauriState};
 
 #[tauri::command]
@@ -196,7 +198,7 @@ pub async fn pause_sync(app: AppHandle, state: TauriState<'_, AppState>) -> Resu
 
 #[tauri::command]
 pub async fn resume_sync(app: AppHandle, state: TauriState<'_, AppState>) -> Result<(), String> {
-    state.scheduler.resume_sync(&app).await
+    Scheduler::resume_sync(Arc::clone(&state.scheduler), &app).await
 }
 
 #[tauri::command]

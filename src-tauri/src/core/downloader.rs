@@ -116,16 +116,22 @@ impl Downloader {
     }
 
     /// Запросить отмену всех текущих загрузок (сигнал во все cancel_rx).
+    ///
+    /// Важно: используем `send_replace`, а не `send`. `send` завершается
+    /// ошибкой и НЕ сохраняет значение, если в этот момент нет ни одного
+    /// получателя (все задачи загрузки уже завершились). После паузы это
+    /// оставляло флаг `true` навсегда, и следующая очередь (`download_queue`)
+    /// сразу завершалась, даже не начав скачивание.
     pub fn cancel(&self) {
-        let _ = self.cancel_tx.send(true);
+        self.cancel_tx.send_replace(true);
     }
 
     pub fn request_cancel(&self) {
-        let _ = self.cancel_tx.send(true);
+        self.cancel_tx.send_replace(true);
     }
 
     pub fn reset_cancel(&self) {
-        let _ = self.cancel_tx.send(false);
+        self.cancel_tx.send_replace(false);
     }
 
     pub async fn download_queue(
@@ -134,6 +140,11 @@ impl Downloader {
         on_complete: Option<Arc<dyn Fn() + Send + Sync>>,
         on_progress_tick: Option<Arc<dyn Fn() + Send + Sync>>,
     ) {
+        // Флаг отмены сбрасывает вызывающий код (reset_cancel) непосредственно
+        // перед запуском очереди. Здесь его сбрасывать нельзя: пауза могла
+        // быть нажата уже после проверки статуса, и очередь не должна её
+        // молча отменять.
+
         // Убедиться, что папка загрузок существует на диске.
         let download_dir = self.download_dir.read().unwrap().clone();
         if !download_dir.is_empty() {
@@ -328,12 +339,39 @@ impl Downloader {
             item.title, final_path.display()
         );
 
+        let expected_size = item.size.max(0) as u64;
         let mut url_refreshed = false;
         let mut network_attempts: u32 = 0;
         loop {
             if *cancel_rx.borrow() {
                 let _ = fs::remove_file(&part_path).await;
                 return Err(DownloadOutcome::Cancelled);
+            }
+
+            // Точка докачки пересчитывается перед каждой попыткой: после
+            // сетевого обрыва .part мог отрасти на несколько чанков.
+            let resume_from = if expected_size > 0 {
+                match fs::metadata(&part_path).await {
+                    Ok(meta) => {
+                        let len = meta.len();
+                        if len >= expected_size {
+                            // .part уже весит как ожидаемый файл (или больше) —
+                            // значит он битый, качаем с нуля.
+                            let _ = fs::remove_file(&part_path).await;
+                            None
+                        } else if len > 0 {
+                            Some(len)
+                        } else {
+                            None
+                        }
+                    }
+                    Err(_) => None,
+                }
+            } else {
+                None
+            };
+            if let Some(offset) = resume_from {
+                eprintln!("[Downloader] Докачка '{}' с {} байт", item.title, offset);
             }
 
             // Прогресс-колбэк с троттлингом (~250 мс): обновляет active_items и
@@ -374,7 +412,13 @@ impl Downloader {
 
             let res = self
                 .provider
-                .download_stream(&url, &part_path, Some(progress_cb), Some(cancel_rx.clone()))
+                .download_stream(
+                    &url,
+                    &part_path,
+                    Some(progress_cb),
+                    Some(cancel_rx.clone()),
+                    resume_from,
+                )
                 .await;
             match res {
                 Ok(size) => {
@@ -418,9 +462,9 @@ impl Downloader {
                         return Err(DownloadOutcome::Cancelled);
                     }
                     // Сетевой обрыв — не помечаем ошибкой сразу, пробуем ещё раз.
+                    // .part файл не удаляем: следующая попытка докачается с того же места.
                     if matches!(e, ProviderError::Network(_)) && network_attempts < 3 {
                         network_attempts += 1;
-                        let _ = fs::remove_file(&part_path).await;
                         eprintln!(
                             "[Downloader] Сетевой обрыв для '{}', попытка {}/3, повтор через 2с...",
                             item.title, network_attempts

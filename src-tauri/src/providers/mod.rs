@@ -77,5 +77,6 @@ pub trait CloudProvider: Send + Sync {
         dest_part_path: &str,
         on_progress: Option<Box<dyn Fn(u64, u64) + Send + Sync>>,
         cancel: Option<tokio::sync::watch::Receiver<bool>>,
+        resume_from: Option<u64>,
     ) -> ProviderResult<u64>;
 }
